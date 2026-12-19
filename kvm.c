@@ -22,7 +22,6 @@ typedef struct {
 static int kvm, vm;
 static Vcpu cpus[MAX_CPUS];
 static struct kvm_cpuid2 *cpuid; /* what every processor reports, but for its own number */
-static pthread_mutex_t dev_lock = PTHREAD_MUTEX_INITIALIZER; /* the devices are one processor's at a time */
 
 static struct kvm_cpuid_entry2 *leaf(uint32_t fn, uint32_t idx)
 {
@@ -166,6 +165,12 @@ void irq_msi(uint64_t addr, uint32_t data)
 {
     struct kvm_msi m = {.address_lo = (uint32_t)addr, .address_hi = (uint32_t)(addr >> 32), .data = data};
     ioctl(vm, KVM_SIGNAL_MSI, &m);
+}
+
+void irq_line(int irq, bool level)
+{
+    struct kvm_irq_level l = {.irq = (uint32_t)irq, .level = level};
+    if (vm) ioctl(vm, KVM_IRQ_LINE, &l);
 }
 
 void kvm_run(void)

@@ -69,6 +69,7 @@ static void on_alarm(int)
 {
     static const char msg[] = "\nmicroemu: timeout\n";
     if (write(2, msg, sizeof msg - 1)) {}
+    term_restore();
     _exit(124);
 }
 
@@ -112,5 +113,6 @@ int main(int argc, char **argv)
     }
     pci_add(0x1b36, 0x0008, 0x060000, 0, 0, nullptr, nullptr); /* the host bridge, 00:00.0 */
     if (opts.disk) nvme_init(opts.disk);
+    uart_init();
     kvm_run();
 }

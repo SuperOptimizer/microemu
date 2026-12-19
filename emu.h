@@ -1,6 +1,7 @@
 /* microemu: one header for the emulator. */
 #ifndef EMU_H
 #define EMU_H
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "bootinfo.h" /* micros' boot protocol: a copy of micros' include/bootinfo.h */
@@ -44,8 +45,11 @@ typedef struct {
 Entry boot_micros(bool gbpages); /* gbpages: the guest's processor has 1 GiB pages */
 
 /* dev.c: the machine's devices, as the guest's processor reaches them */
+extern pthread_mutex_t dev_lock; /* held around everything below: the devices are one thread's at a time */
 void io_port(uint16_t port, bool out, int size, void *data); /* size 1, 2 or 4 */
 void io_mmio(uint64_t addr, bool write, int size, void *data);
+void uart_init(void);    /* standard input becomes the serial port's */
+void term_restore(void); /* the terminal as it was found; exit() does this itself */
 [[noreturn]] void guest_exit(int code); /* output flushed, and out */
 
 /* pci.c: a PCI Express bus of single-function devices, each with one 64-bit memory BAR and MSI-X */
@@ -62,5 +66,6 @@ void nvme_init(const char *path); /* an NVMe controller whose one namespace is t
 /* kvm.c: processors by Linux's KVM */
 void kvm_run(void); /* builds the machine, boots it and runs until the guest leaves */
 void irq_msi(uint64_t addr, uint32_t data); /* a message-signalled interrupt: the write a device would do to an APIC */
+void irq_line(int irq, bool level);         /* one of the PC's sixteen interrupt lines, as its I/O APIC sees it */
 
 #endif
