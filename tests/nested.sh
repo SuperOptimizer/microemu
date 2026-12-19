@@ -35,7 +35,7 @@ chmod +x "$r/init"
 (cd "$r" && find . | cpio -o -H newc 2> /dev/null | gzip -1) > "$t/initramfs.gz"
 timeout "${NEST_TIMEOUT:-900}" qemu-system-x86_64 -machine q35 -cpu max,+svm -smp 4 -m 3G -kernel "$NEST_KERNEL" -initrd "$t/initramfs.gz" \
     -append "console=ttyS0 panic=-1 loglevel=4" -display none -serial stdio -no-reboot 2>&1 | tr -d '\r' > "$t/log"
-grep -a -e '^\[.*\] test' -e '^\[.*\] glibc' -e '^\[.*\] tty: ok' -e '^\[.*\] files' -e '^\[.*\] procs' -e '^FAIL' -e '^PASS' -e '^nested' "$t/log" | tail -n 30
+grep -a -e '^\[.*\] test' -e '^glibc' -e '^tty: ok' -e '^files' -e '^procs' -e '^threads' -e '^signals: [oF]' -e '^FAIL' -e '^PASS' -e '^nested' "$t/log" | tail -n 36
 grep -aq '^nested: status 0$' "$t/log" && exit 0
 tail -n 40 "$t/log"
 exit 1

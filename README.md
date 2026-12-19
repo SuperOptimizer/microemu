@@ -34,9 +34,9 @@ Needs clang, and Linux with KVM (`/dev/kvm`) to run.
 ## Tested
 `make nested`, which is `make test` inside a Linux guest (Ubuntu's 7.0 kernel and its KVM) on QEMU 8.2's emulated AMD
 processor: micros with 4 processors passes all its self tests in microemu (memory, threads, timers, cross-processor
-calls, the NVMe disk by interrupt, its file tree, pipes, fork and exec, 94 Linux processes and their children, and a
-program reading a line and then single keys that the test types at the serial port), reports a deliberate fault, and
-returns a program's exit status.
+calls, the NVMe disk by interrupt, its file tree, pipes, fork and exec, threads and futexes across the processors,
+signals, 98 Linux processes and their children, and programs that read a line, single keys and a ^C that the test
+types at the serial port), reports a deliberate fault, and returns a program's exit status.
 
 Writing it found two things in micros that QEMU's emulated processor had hidden: it programmed the local APIC's timer
 before switching the APIC on, which real processors and KVM do not allow, and a test that depended on what had been

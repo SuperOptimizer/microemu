@@ -32,14 +32,14 @@ fail() {
     exit 1
 }
 mkfifo "$t/keys"
-typist "$t/test.raw" 'tty: type a line' 'hello micros\n' 'tty: type keys' 'abc' &
+typist "$t/test.raw" 'tty: type a line' 'hello micros\n' 'tty: type keys' 'abc' 'signals: type ^C' '\003' &
 in=$t/keys boot test -m 1G -smp 4 -disk "$t/disk.img" -append "test tty"
 : > "$t/done"
 wait
-grep -a -e '\] test' -e '\] glibc' -e '\] tty: ok' -e '\] files' -e '\] procs' "$t/test.log" | tail -n 24
+grep -a -e '\] test' -e '^glibc' -e '^tty: ok' -e '^files' -e '^procs' -e '^threads' -e '^signals: [oF]' "$t/test.log" | tail -n 30
 [ "$status" -eq 0 ] && grep -aq '\] tests: all passed$' "$t/test.log" || fail "the self tests" test
-for line in 'tty: ok, a line and then the keys abc' 'files: ok' 'procs: ok'; do
-    grep -aq "\\] $line\$" "$t/test.log" || fail "the test programs did not say \"$line\"" test
+for line in 'tty: ok, a line and then the keys abc$' 'files: ok$' 'procs: ok$' 'threads: ok ' 'signals: ok$'; do # what its programs say
+    grep -aq "^$line" "$t/test.log" || fail "the test programs did not say \"$line\"" test
 done
 boot panic -m 512M -smp 2 -append "test=panic"
 [ "$status" -eq 1 ] && grep -aq 'panic: page fault .* address 8$' "$t/panic.log" && grep -aq 'backtrace: ffffffff8' "$t/panic.log" ||
