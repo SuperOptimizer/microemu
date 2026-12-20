@@ -29,10 +29,11 @@ grep -a -e '\] apic' -e '\] time' -e '\] smp' -e '\] nvme' -e '\] power' -e '\] 
 [ "$status" -eq 0 ] && grep -aq '\] tests: all passed$' "$t/test.log" || fail "the self tests" test
 for line in 'apic: xAPIC, id 0$' 'time: TSC .* MHz (HPET)$' 'smp: 32 of 32 processors$' 'power: can turn the machine off, .* ACPI mode turned on$' \
     'test: nvme0n1 ok (not the test disk: read only' 'test: nvme1n1 ok (not the test disk: read only' 'test: nvme2n1 ok (the test disk: written and read back' \
-    'processor: AMD Ryzen 9 9950X 16-Core Processor; 32 of 32 running' 'power: off$' 'nvme2: shut down$'; do
+    'processor: AMD Ryzen 9 9950X 16-Core Processor; 32 of 32 running' 'net0: RTL8126 (649) at 09:00.0, 02:00:6d:65:6d:75$' 'power: off$' 'nvme2: shut down$'; do
     grep -aq "\] $line" "$t/test.log" || fail "the kernel did not say \"$line\"" test
 done
 [ "$sums" = "$(cat "$t/first.img" "$t/second.img" | sha256sum)" ] || fail "a disk that is not the test disk was written to" test
+grep -aq '\] net0: link up' "$t/test.log" && fail "a link with no cable (tests/net.sh has the cable)" test
 boot button -m 512M -smp 3 -button 5 -append "pager=3"
 [ "$status" -eq 0 ] && grep -aq '\] power: the power button$' "$t/button.log" || fail "the power button" button
 boot restart -m 512M -smp 2 -append "restart"

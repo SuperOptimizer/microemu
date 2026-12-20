@@ -305,5 +305,5 @@ void nvme_add(int bdf, uint16_t vendor, uint16_t device, const char *model, cons
     n->nblocks = (uint64_t)st.st_size >> LBA_SHIFT;
     if (!n->nblocks) die("%s: not a block of disk", path);
     n->vendor = vendor, n->model = model, n->number = number++;
-    n->pci = pci_add(bdf, vendor, device, 0x010802, BELLS + NQ * 8, NQ, nvme_mmio, n);
+    n->pci = pci_add(bdf, vendor, device, 0x010802, 0, BELLS + NQ * 8, NQ, nvme_mmio, n);
 }

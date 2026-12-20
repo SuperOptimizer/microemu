@@ -8,6 +8,7 @@
 #   make same MICROS=DIR    the translator against the interpreter on a whole run of micros (tests/same.sh;
 #                           MACHINE=desk: on the desk machine)
 #   make desk MICROS=DIR    micros on the desk machine, a machine in the shape of a real one (tests/desk.sh; JIT=1)
+#   make net MICROS=DIR     micros on the network: the desk machine's card, a cable that is a socket (tests/net.sh)
 #   make nested MICROS=DIR  the KVM half without /dev/kvm, in a Linux guest under QEMU (see tests/nested.sh)
 CC := clang
 B  := build
@@ -51,9 +52,11 @@ same: $(B)/microemu
 	sh tests/same.sh $(B)/microemu $(MICROS) $(MACHINE)
 desk: $(B)/microemu
 	sh tests/desk.sh $(B)/microemu $(MICROS)
+net: $(B)/microemu
+	sh tests/net.sh $(B)/microemu $(MICROS)
 nested: $(B)/microemu
 	sh tests/nested.sh $(B)/microemu $(MICROS)
 clean:
 	rm -rf $(B)
-.PHONY: all test insn same desk nested clean
+.PHONY: all test insn same desk net nested clean
 -include $(OBJ:.o=.d)

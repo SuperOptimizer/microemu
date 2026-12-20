@@ -76,6 +76,16 @@ void irq_line(int irq, bool level)
     else
         kvm_line(irq, level);
 }
+void on_machine(void (*fn)(void *), void *arg)
+{
+    if (opts.emulate) {
+        emu_call(fn, arg);
+        return;
+    }
+    pthread_mutex_lock(&dev_lock);
+    fn(arg);
+    pthread_mutex_unlock(&dev_lock);
+}
 uint64_t time_now(void) { return emu_now(); } /* (only the desk machine's devices ask, and its processors are the interpreter) */
 
 static uint64_t size_arg(const char *s)
@@ -127,6 +137,8 @@ int main(int argc, char **argv)
             opts.timeout = atoi(v);
         else if (!strcmp(a, "-button"))
             opts.button = atoi(v);
+        else if (!strcmp(a, "-net"))
+            opts.net = v;
         else if (!strcmp(a, "-machine")) {
             if (strcmp(v, "pc") && strcmp(v, "desk")) die("the machines are pc and desk, not %s", v);
             opts.desk = !strcmp(v, "desk");
@@ -152,8 +164,9 @@ int main(int argc, char **argv)
     if (opts.desk)
         desk_init();
     else {
-        pci_add(-1, 0x1b36, 0x0008, 0x060000, 0, 0, nullptr, nullptr); /* the host bridge, 00:00.0 */
+        pci_add(-1, 0x1b36, 0x0008, 0x060000, 0, 0, 0, nullptr, nullptr); /* the host bridge, 00:00.0 */
         for (int i = 0; i < opts.ndisk; i++) nvme_add(-1, 0x1b36, 0x0010, "microemu NVMe", opts.disk[i]);
+        if (opts.net) rtl8126_add(-1, opts.net);
     }
     pci_ready();
     uart_init();

@@ -272,6 +272,8 @@ typedef struct {
     int irq;
     uint64_t addr;
     uint32_t data;
+    void (*fn)(void *); /* not an interrupt: something to do here, where the guest's memory is ours to touch */
+    void *arg;
 } Ext;
 static pthread_mutex_t ext_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ext_cond;
@@ -281,6 +283,12 @@ static atomic_bool ext_some, started;
 static pthread_t emu_thread;
 static void ext_do(Ext e)
 {
+    if (e.fn) {
+        pthread_mutex_lock(&dev_lock);
+        e.fn(e.arg);
+        pthread_mutex_unlock(&dev_lock);
+        return;
+    }
     if (!e.msi) {
         if (e.irq >= 0) ioapic_line((unsigned)e.irq, e.level);
         return;
@@ -302,6 +310,7 @@ static void ext_take(Ext e)
 }
 void emu_msi(uint64_t addr, uint32_t data) { ext_take((Ext){.msi = true, .addr = addr, .data = data}); }
 void emu_line(int irq, bool level) { ext_take((Ext){.irq = irq, .level = level}); }
+void emu_call(void (*fn)(void *), void *arg) { ext_take((Ext){.fn = fn, .arg = arg}); }
 static void ext_drain(void)
 {
     static Ext mine[countof(ext)];

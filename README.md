@@ -12,13 +12,15 @@ generator is [microc](https://github.com/SuperOptimizer/microc).
     make insn                   # the interpreter against this machine's processor, instruction by instruction
     make same MICROS=../micros  # the translator against the interpreter: one run of micros, the same both ways
     make desk MICROS=../micros  # micros on the desk machine: a machine in the shape of a real one (JIT=1: translated)
+    make net MICROS=../micros   # micros on the network: the desk machine's card, and a script at the cable's other end
     build/microemu -machine desk -jit -smp 32 -m 4G -disk a.img -disk b.img -disk c.img -append "test poweroff" kernel.elf
     make nested MICROS=../micros  # make test's KVM half on a machine without /dev/kvm (tests/nested.sh says what it wants)
 
 `-machine` which machine: `pc`, the small one (the default), or `desk` (below). `-m` memory (default 1G), `-smp`
 processors (1), `-initrd` the tar archive micros loads programs from, `-disk` a file that becomes an NVMe disk (up to
 four times; three on the desk machine), `-append` the kernel's command line, `-timeout` seconds before giving up,
-`-button` the seconds of the guest's time after which the desk machine's power button is pressed. `-emulate` runs the
+`-button` the seconds of the guest's time after which the desk machine's power button is pressed, `-net PATH` a cable
+for the network card (below; it also gives the small machine one). `-emulate` runs the
 processors on the interpreter although there is KVM; `-jit` on the interpreter with the translator; `-warp`
 (interpreter) does not wait out the guest's idle time and makes its random numbers a fixed sequence, so a run repeats
 exactly; `-count` says how many instructions were run and how fast, and what the translator did. The guest's serial
@@ -72,6 +74,12 @@ them everything else is built all the same and `-jit` says what is missing.
   machine bridges to more, with devices of several functions, numbered and given addresses as firmware would (`pci.c`).
 - **NVMe:** a controller for each `-disk`, with one namespace, a file; queues created and deleted, reads and writes
   of any length the standard's PRP lists can describe, straight between the file and the guest's pages (`nvme.c`).
+- **Network card:** a Realtek RTL8126 (`rtl8126.c`), the desk machine's, as far as a driver needs it to be one: reset,
+  the two rings of descriptors and the bit that says there is something to send, the receive filter and the gate in
+  front of it, interrupts by MSI-X with their mask and status, the windows onto the MAC's and the PHY's further
+  registers, the link and its speed; the rest of its 64 KiB of registers are kept and read back. Its cable is a Unix
+  datagram socket, a frame a datagram: `-net PATH` binds PATH and sends to PATH.peer, where the other end (a script,
+  another microemu's peer) is bound. Without `-net` the desk machine's card is there with its link down.
 - **Leaving:** a write to port 0xf4 ends the emulator with that status.
 
 ### The desk machine
@@ -95,8 +103,8 @@ guest. Its processors are always the interpreter's (or `-jit`).
   with a battery in CMOS memory. All tell the guest's own time. None of them interrupts yet.
 - **Buses** (`desk.c`): the real machine's PCI tree, all 69 functions on buses up to 7c: root ports, the chipset's switch
   and a second switch behind it, with the three disks at 02:00.0, 0d:00.0 and 12:00.0 under their real vendors' ids
-  and names. Everything else (graphics, the network card, Wi-Fi, USB, SATA) is there to be found and says what it
-  is, but has no registers: a model each is the next work.
+  and names, and the network card at 09:00.0. Everything else (graphics, Wi-Fi, USB, SATA) is there to be found and
+  says what it is, but has no registers: a model each is the next work.
 - **Firmware's name for it:** SMBIOS tables with the board and firmware version.
 
 ## Tested
@@ -138,9 +146,17 @@ bytes. It stays in xAPIC mode, measures the counter against the HPET (999.999 MH
 32 processors by their APIC ids, turns ACPI mode on, finds the three disks behind the bridges, passes all its self
 tests, leaves the two disks that are not its test disk exactly as they were, and turns the machine off itself
 (status 0). Then the power button five seconds into a run, which the kernel notices and obeys, and a restart (status
-122). By the interpreter and with the translator; `make same MACHINE=desk`: the same 1,323,874,381 instructions and
+122). By the interpreter and with the translator; `make same MACHINE=desk`: the same 989,858,787 instructions and
 the same log both ways. The kernel's other ways to measure the counter, asked for by name, agree: 999.992 MHz by the
 power-management timer, 1000.000 by the 8254.
+**The network.** `make net`: three boots with `tests/net.py` at the other end of the cable, a machine at 192.0.2.2
+that is also the gateway and the DHCP server, and that checks every frame it is sent (lengths, the IP, ICMP and UDP
+checksums, who it was addressed to). With an address from the command line micros announces it, answers ARP and an
+echo request, sends its console from the first line of the boot, and has its terminal program typed at through the
+console's port, while a stranger's datagram, two with wrong checksums, a fragment, an echo request for another
+address and a two-byte frame are ignored. With none it gets one by DHCP for eight seconds, renews it twice, reaches
+a machine beyond the gateway four times and is turned off by the power button. On the small machine it faults on
+purpose and the panic's report arrives over the network. By the interpreter and with the translator.
 It found one thing in micros, which looked for `_S5_` only where sixteen more bytes followed it and so missed it in a
 table that ends there; and one here: the loop that gives the processors their turns looked at every processor's timer
 before every turn, and a processor that waits for another with `pause` gives its turn up at once, so 32 processors
@@ -161,13 +177,20 @@ take 7 s with the translator where they took 38.
 - Anything on a real machine's KVM, Intel's or AMD's. The only KVM it has met is the one above.
 - Other processors starting when the host uses nested paging: QEMU's emulation of it hangs on real-mode guests (a bare
   five-instruction one too), so the nested test turns it off.
+- The network card against the card. Realtek publishes no description of the RTL8126: the model is what the drivers
+  written for the card (Linux's r8169, read for the registers and their order, not copied) show a driver to rely on,
+  and micros's driver was then written against the model, so the two agree with each other and neither has met the
+  hardware. The many settings a driver gives the card at start are stored and not checked; there is no PHY beyond its
+  control, status and speed registers; no checksum or segmentation offload, one queue, no statistics. With KVM's
+  processors the card has not run at all (`make net` uses the interpreter).
 - The NVMe commands micros does not send: queue deletion, flush, get features, a PRP list that continues in a second
   page.
 - The serial port at a real terminal: the tests type through a pipe.
 - Speed. A command to the disk runs on the processor thread that rang the doorbell, under the one device lock.
 
 ## Next
-A model of the desk machine's network card (RTL8126), then of its USB controllers; a second kind of disk; timers that
+A model of the desk machine's USB controllers; a cable that ends in the host's network (a tap device) and not only
+in a script; a second kind of disk; timers that
 interrupt; disk commands off the processor threads; the translator's blocks joined to
 each other (each still returns to a lookup before the next: joining them wants a jump between functions, which
 microc's IR does not have), loops of more than one block, and vector moves translated; and micros's own hypervisor
@@ -183,9 +206,10 @@ under the same machine model, so this runs on micros and not only on Linux.
     apic.c       ... its interrupt controllers, clock and the loop that runs the processors
     jit.c        ... the translator in front of it: guest code into microc's IR, and microc's code run
     dev.c        I/O ports: the serial port and its input, the way out
-    pci.c        the PCI buses; nvme.c: the disks on them
+    pci.c        the PCI buses; nvme.c: the disks on them; rtl8126.c: the network card
     desk.c       the desk machine: its processor's name for itself, its APIC ids, its PCI tree, its SMBIOS
     pc.c         ... its HPET, ACPI registers and power button, 8254 and CMOS clock
     tests/       run.sh: the tests; insn.c: the interpreter and the translator against the host's processor;
                  same.sh: the translator against the interpreter on a run of micros; desk.sh: micros on the desk
-                 machine; nested.sh: run.sh on KVM where there is none, in a Linux guest
+                 machine; net.sh and net.py: micros on the network, and the other end of its cable; nested.sh:
+                 run.sh on KVM where there is none, in a Linux guest

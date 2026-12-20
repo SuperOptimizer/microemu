@@ -8,8 +8,9 @@
    levels of switches on buses up to 7c.
 
    What we cannot run we do not claim: the real processor's AVX-512, SVM, SSE4a and whatever else cpu.c lacks are
-   absent from CPUID. Its time-stamp counter runs at 1 GHz like any of ours, not at 4.3. And only the disks are
-   devices: every other function is there to be found and says what it is, but has no registers. */
+   absent from CPUID. Its time-stamp counter runs at 1 GHz like any of ours, not at 4.3. And only the disks and the
+   network card (rtl8126.c) are devices: every other function is there to be found and says what it is, but has no
+   registers. */
 #include <string.h>
 #include "emu.h"
 
@@ -137,8 +138,10 @@ void desk_init(void)
         int bdf = BDF(map[i].bus, map[i].dev, map[i].fn);
         if (!map[i].class_code)
             pci_bridge(bdf, map[i].vendor, map[i].device, map[i].first, map[i].last);
+        else if (map[i].vendor == 0x10ec)
+            rtl8126_add(bdf, opts.net);
         else if (map[i].class_code != NVME)
-            pci_add(bdf, map[i].vendor, map[i].device, map[i].class_code, 0, 0, nullptr, nullptr);
+            pci_add(bdf, map[i].vendor, map[i].device, map[i].class_code, 0, 0, 0, nullptr, nullptr);
         else if (disk < opts.ndisk) /* a slot with no file for it is an empty slot */
             nvme_add(bdf, map[i].vendor, map[i].device, model[disk], opts.disk[disk]), disk++;
     }

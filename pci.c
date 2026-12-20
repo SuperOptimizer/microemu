@@ -1,6 +1,7 @@
 /* PCI Express: segment 0, its configuration space in memory at ECAM_BASE (ACPI's MCFG says so), a megabyte a bus. A
    function is a device's, with at most one memory BAR, 64-bit, which holds its registers and after them its MSI-X
-   table and pending bits; or a bridge's, which leads to the buses numbered from its secondary to its subordinate.
+   table and pending bits (it is the first BAR, or the third behind one of I/O ports that lead nowhere, as some cards
+   have it); or a bridge's, which leads to the buses numbered from its secondary to its subordinate.
    Bus numbers are given by whoever builds the machine and addresses are assigned in pci_ready(), both as firmware
    leaves them for a kernel; a guest may move a BAR. What is behind a bridge is reached whatever the bridge's own
    registers say: they are there to be read, nothing is forwarded by them. */
@@ -10,7 +11,7 @@
 
 #define MAXVEC 128
 struct PciFn {
-    int bdf;
+    int bdf, bar; /* bar: where in configuration space its memory BAR is */
     uint8_t cfg[256], wmask[256]; /* configuration space, and which of its bits the guest can write */
     uint64_t reg_size, bar_size;  /* the device's registers; the whole BAR: registers, MSI-X table page, pending page */
     PciMmio mmio;
@@ -49,21 +50,23 @@ static PciFn *place(int bdf, uint16_t vendor, uint16_t device, uint32_t class_co
     f->bdf = bdf;
     return at[bdf] = fns[nfn++] = f;
 }
-PciFn *pci_add(int bdf, uint16_t vendor, uint16_t device, uint32_t class_code, uint64_t reg_size, int nvec, PciMmio mmio, void *dev)
+PciFn *pci_add(int bdf, uint16_t vendor, uint16_t device, uint32_t class_code, int bar, uint64_t reg_size, int nvec, PciMmio mmio, void *dev)
 {
     if (nvec > MAXVEC) die("pci: too many interrupts for one device");
     PciFn *f = place(bdf, vendor, device, class_code);
+    f->bar = 0x10 + 4 * bar;
     uint8_t *c = f->cfg, *w = f->wmask;
     put16(c + 0x2c, vendor), put16(c + 0x2e, device); /* subsystem */
     f->mmio = mmio, f->dev = dev, f->nvec = nvec;
     if (reg_size) {
         f->reg_size = UP(reg_size, PAGE);
         for (f->bar_size = PAGE; f->bar_size < f->reg_size + 2 * PAGE;) f->bar_size <<= 1;
-        put64(c + 0x10, 4);                  /* memory, 64-bit; where is pci_ready's to say */
-        put64(w + 0x10, ~(f->bar_size - 1)); /* only the address bits above its size can be written: how a guest sizes it */
+        if (bar) put32(c + 0x10, 1), put32(w + 0x10, ~0xffu); /* 256 I/O ports, at no address */
+        put64(c + f->bar, 4);                  /* memory, 64-bit; where is pci_ready's to say */
+        put64(w + f->bar, ~(f->bar_size - 1)); /* only the address bits above its size can be written: how a guest sizes it */
         c[6] = 0x10, c[0x34] = 0x40;         /* a capability list: MSI-X */
         c[0x40] = 0x11, put16(c + 0x42, (uint16_t)(nvec - 1)), w[0x43] = 0xc0; /* enable, mask all */
-        put32(c + 0x44, (uint32_t)f->reg_size), put32(c + 0x48, (uint32_t)(f->reg_size + PAGE)); /* table and pending bits, both in BAR 0 */
+        put32(c + 0x44, (uint32_t)f->reg_size | (uint32_t)bar), put32(c + 0x48, (uint32_t)(f->reg_size + PAGE) | (uint32_t)bar); /* table and pending bits, both in that BAR */
         for (int i = 0; i < nvec; i++) f->msix[i][3] = 1;
     }
     return f;
@@ -91,7 +94,7 @@ void pci_ready(void)
         if ((f->bdf & 7) && at[f->bdf & ~7]) at[f->bdf & ~7]->cfg[0xe] |= 0x80; /* a device of several functions says so in its first */
         if (!f->bar_size) continue;
         next = UP(next, MAX(f->bar_size, f->bdf >> 8 ? MiB : PAGE));
-        put64(f->cfg + 0x10, next | 4);
+        put64(f->cfg + f->bar, next | 4);
         next += f->bar_size;
     }
     if (next > IOAPIC_BASE) die("pci: the devices' registers do not fit below the interrupt controllers");
@@ -102,7 +105,7 @@ void pci_ready(void)
         for (int k = 0; k < nfn; k++) {
             PciFn *f = fns[k];
             if (!f->bar_size || f->bdf >> 8 < c[0x19] || f->bdf >> 8 > c[0x1a]) continue;
-            lo = MIN(lo, get64(f->cfg + 0x10) & ~0xfull), hi = MAX(hi, (get64(f->cfg + 0x10) & ~0xfull) + f->bar_size);
+            lo = MIN(lo, get64(f->cfg + f->bar) & ~0xfull), hi = MAX(hi, (get64(f->cfg + f->bar) & ~0xfull) + f->bar_size);
         }
         /* its windows: memory around what is behind it, or closed (a base above its limit); none for I/O ports or prefetchable memory */
         put16(c + 0x20, hi ? (uint16_t)(lo >> 16 & 0xfff0) : 0xfff0), put16(c + 0x22, hi ? (uint16_t)((hi - 1) >> 16 & 0xfff0) : 0);
@@ -142,7 +145,7 @@ bool pci_mmio(uint64_t addr, bool write, int size, void *data)
     }
     for (int i = 0; i < nfn; i++) {
         PciFn *f = fns[i];
-        uint64_t base = get64(f->cfg + 0x10) & ~0xfull, off = addr - base;
+        uint64_t base = f->bar ? get64(f->cfg + f->bar) & ~0xfull : 0, off = addr - base;
         if (!f->bar_size || !(f->cfg[4] & 2) || addr < base || off >= f->bar_size) continue;
         if (off < f->reg_size)
             f->mmio(f->dev, off, write, size, data);

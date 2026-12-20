@@ -23,7 +23,7 @@ typedef struct {
     int ncpu, timeout, ndisk, button; /* button: the power button is pressed after that many seconds of the guest's time; 0: never */
     bool emulate, warp, count, jit; /* the processors are our interpreter; its clock skips the time nothing runs; it says how much it ran; the translator is in front of it */
     bool desk;                      /* the machine is the desk workstation's (desk.c), not the small PC */
-    const char *kernel, *initrd, *cmdline, *disk[4];
+    const char *kernel, *initrd, *cmdline, *disk[4], *net; /* net: the socket the network card's cable ends in */
 } Opts;
 extern Opts opts;
 [[noreturn, gnu::format(printf, 1, 2)]] void die(const char *fmt, ...);
@@ -61,7 +61,8 @@ typedef void (*PciMmio)(void *dev, uint64_t off, bool write, int size, void *dat
 #define BDF(bus, dev, fn) ((bus) << 8 | (dev) << 3 | (fn))
 extern int pci_buses; /* how many configuration space covers: 1 until a bridge is added, then all 256 */
 PciFn *pci_add(int bdf /* -1: the next free place on bus 0 */, uint16_t vendor, uint16_t device, uint32_t class_code /* class, subclass, interface */,
-               uint64_t reg_size, int nvec, PciMmio mmio, void *dev); /* reg_size 0: no registers and no interrupts (nvec vectors otherwise) */
+               int bar /* which BAR its registers are: 0 or 2 */, uint64_t reg_size, int nvec, PciMmio mmio, void *dev);
+               /* reg_size 0: no registers and no interrupts (nvec vectors otherwise) */
 void pci_bridge(int bdf, uint16_t vendor, uint16_t device, int secondary, int subordinate); /* to the buses secondary .. subordinate */
 void pci_ready(void);                   /* all are added: addresses for their registers, windows for the bridges, as firmware leaves them */
 void pci_msix(PciFn *f, int vec);       /* the device interrupts */
@@ -69,6 +70,9 @@ bool pci_mmio(uint64_t addr, bool write, int size, void *data); /* false: not th
 
 /* nvme.c */
 void nvme_add(int bdf, uint16_t vendor, uint16_t device, const char *model, const char *path); /* an NVMe controller whose one namespace is that file */
+
+/* rtl8126.c */
+void rtl8126_add(int bdf, const char *wire); /* a Realtek RTL8126 network card; wire: the socket its cable ends in, or null for none */
 
 /* pc.c: what a PC has besides, and a kernel written for real machines looks for: the HPET, ACPI's timer, registers and
    power button, the 8254, the clock with a battery. Only the desk machine has them. */
@@ -87,6 +91,7 @@ uint64_t desk_smbios(uint8_t *page, uint64_t pa); /* SMBIOS tables into that pag
 /* Interrupts from the devices, to whichever kind of processors the machine has (main.c hands them on). */
 void irq_msi(uint64_t addr, uint32_t data); /* a message-signalled interrupt: the write a device would do to an APIC */
 void irq_line(int irq, bool level);         /* one of the PC's interrupt lines, by the number ACPI gives it (its GSI) */
+void on_machine(void (*fn)(void *), void *arg); /* from a thread of our own: fn(arg) soon, where a device may touch the guest, dev_lock held */
 
 /* kvm.c: processors by Linux's KVM */
 void kvm_run(void); /* builds the machine, boots it and runs until the guest leaves */
@@ -208,6 +213,7 @@ void emu_run(void);
 void emu_msi(uint64_t addr, uint32_t data);
 void emu_line(int irq, bool level);
 uint64_t emu_now(void); /* the clock, from a device the running processor has reached */
+void emu_call(void (*fn)(void *), void *arg);
 
 /* jit.c: a translator in front of the interpreter, with microc as its code generator (built in when make finds microc) */
 extern uint8_t *jit_code; /* by page of the guest's memory: translated code was made from it. Null: no translator */
