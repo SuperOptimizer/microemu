@@ -6,7 +6,13 @@
    Only what a program can run: no privileged state, no control transfers, nothing whose answer depends on the machine
    (cpuid, rdtsc, rdrand, xsave). Needs a host with AVX2, BMI2, FMA and F16C: an x86-64-v3 machine.
 
-   usage: insn [ROUNDS [SEED [NAME]]]   rounds for each kind (2000), the random seed (1), only kinds whose name has NAME in it */
+   With -jit the second runner is the interpreter with the translator in front of it, every block translated the first
+   time it is met: the kinds the translator knows are then its work (how many, it says; too few is a failure), the
+   others still the interpreter's. After that, the translator against the interpreter alone on stretches of several
+   instructions with jumps between them (seq() below), 50 for each round asked for.
+
+   usage: insn [-jit] [ROUNDS [SEED [NAME]]]   rounds for each kind (2000), the random seed (1), only kinds whose name has
+                                               NAME in it ("stretches": only the stretches) */
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -183,7 +189,7 @@ typedef struct {
     uint32_t f, undef; /* undef: the flags not compared */
 } Pat;
 static Pat pats[2048];
-static int npat;
+static int npat, nint; /* nint: the kinds before it work on the general registers */
 static void add(const char *name, uint8_t pfx, unsigned mapop, int ext, uint32_t f, uint32_t undef)
 {
     if (npat == countof(pats)) die("too many kinds");
@@ -295,6 +301,7 @@ static void patterns(void)
     add("mulx", 0xf2, 0x2f6, -1, F_VEX | F_V | F_WR, 0), add("bextr", 0, 0x2f7, -1, F_VEX | F_V | F_WR, SF | AF | PF);
     add("shlx", 0x66, 0x2f7, -1, F_VEX | F_V | F_WR, 0), add("sarx", 0xf3, 0x2f7, -1, F_VEX | F_V | F_WR, 0), add("shrx", 0xf2, 0x2f7, -1, F_VEX | F_V | F_WR, 0);
     add("rorx", 0xf2, 0x3f0, -1, F_VEX | F_WR | F_I8, 0);
+    nint = npat;
 
     /* vectors: moves */
     vec("movups", 0, 0x110, -1, 0, false, true), vec("movupd", 1, 0x110, -1, 0, false, true);
@@ -494,7 +501,7 @@ static int emit(const Pat *p, uint8_t *code, State *s)
 }
 
 static Cpu cpu;
-static uint8_t *native_data, *guest_data, *guest_code, pool[3][DATA_SIZE];
+static uint8_t *native_data, *guest_data, *guest_code, pool[3][DATA_SIZE], guest_first[DATA_SIZE];
 static sigjmp_buf back;
 static volatile int trap;
 static void on_fault(int, siginfo_t *, void *arg)
@@ -542,6 +549,8 @@ static void setup(void)
     }
 }
 
+static bool with_jit;
+static long translated;     /* -jit: rounds in which the translator's code ran the instruction, not the interpreter */
 static int failures, shown; /* shown: of the kind being tried */
 static long faulted;                                              /* rounds that ended in the same fault on both */
 static void report(const Pat *p, const uint8_t *code, int n, const State *before, const char *fmt, ...)
@@ -583,22 +592,32 @@ static bool one(const Pat *p)
         memcpy(native_data + (STACK - DATA), &fl, 8);
     }
     if (!strncmp(p->name, "ldmxcsr", 7) || !strncmp(p->name, "vldmxcsr", 8)) return true; /* any bits at all: tried below with fair ones instead */
-    memcpy(guest_data, native_data, DATA_SIZE);
+    memcpy(guest_data, native_data, DATA_SIZE), memcpy(guest_first, native_data, DATA_SIZE);
     memcpy((void *)CODE, code, (size_t)n);
     memcpy((uint8_t *)CODE + n, "\xff\x25\0\0\0\0", 6);
     uint64_t home = (uint64_t)native_back;
     memcpy((uint8_t *)CODE + n + 6, &home, 8);
     memcpy(guest_code, (void *)CODE, 32);
+    if (with_jit) jit_wrote(guest_code, 32);
 
     nat = s, trap = -1;
     if (!sigsetjmp(back, 0)) native_run();
     else __asm__ volatile("ldmxcsr mxcsr_host(%rip)\n\tvzeroupper");
 
-    memcpy(cpu.r, s.gpr, sizeof s.gpr);
-    cpu.rip = CODE, cpu.rflags = s.rflags, cpu.mxcsr = s.mxcsr;
-    memcpy(cpu.v, s.ymm, sizeof s.ymm);
     int got = -1;
-    for (int step = 0; step < 4096 && got < 0 && cpu.rip == CODE; step++) got = cpu_run(&cpu, 1);
+    for (int pass = 0; pass < 1 + with_jit; pass++) { /* with the translator twice: the second time the interpreter's tables are full, and none of it is the interpreter's */
+        static Cpu was;
+        if (pass) memcpy(&cpu, &was, offsetof(Cpu, apic)), memcpy(guest_data, guest_first, DATA_SIZE);
+        else memcpy(&was, &cpu, offsetof(Cpu, apic));
+        memcpy(cpu.r, s.gpr, sizeof s.gpr);
+        cpu.rip = CODE, cpu.rflags = s.rflags, cpu.mxcsr = s.mxcsr;
+        memcpy(cpu.v, s.ymm, sizeof s.ymm);
+        got = -1;
+        uint64_t before = jit_count();
+        /* (with the translator two at a time: its block is the instruction and the jump after it, and it starts none it may not finish) */
+        for (int step = 0; step < 4096 && got < 0 && cpu.rip == CODE; step++) got = cpu_run(&cpu, 1 + with_jit);
+        if (pass) translated += jit_count() - before >= 2; /* (one is the jump alone, after the interpreter did the instruction) */
+    }
     if (got == 0x100) {
         report(p, code, n, &s, "the interpreter does not have it");
         return false;
@@ -640,8 +659,112 @@ static bool one(const Pat *p)
     return true;
 }
 
+/* The translator against the interpreter alone. A stretch of several instructions, most of them of the kinds compiled
+   code is made of, with jumps and calls over some of them (the jumps by the flags), is run three times from one start:
+   by the interpreter, then twice with the translator in front of it, which the second time finds its translations made
+   and the interpreter's tables full. Each runs until it faults (the stretch ends in a jump to nowhere). The registers,
+   the flags, memory, the fault and the number of instructions it took must come out the same. */
+enum { BUDGET = 4096 };
+static long seq_skipped, seq_len;
+static int seq_run(const Cpu *start, const uint8_t *data, bool jit, int64_t *took)
+{
+    uint8_t *map = jit_code;
+    memcpy(&cpu, start, offsetof(Cpu, apic));
+    memcpy(guest_data, data, DATA_SIZE);
+    if (!jit) jit_code = nullptr;
+    int got = cpu_run(&cpu, BUDGET);
+    jit_code = map;
+    *took = BUDGET - cpu.left;
+    return got;
+}
+static bool seq(long round)
+{
+    static uint8_t data[DATA_SIZE], data_ref[DATA_SIZE], code[PAGE];
+    static Cpu start, ref;
+    State s;
+    uint8_t item[16][32];
+    int len[16], kind[16], at[17], k = 2 + (int)rnd(14), n = 0;
+    for (int i = 0; i < 16; i++) s.gpr[i] = rnd_reg();
+    s.gpr[4] = STACK;
+    s.rflags = 0x202 | (rnd64() & (ALLF | DF));
+    s.mxcsr = 0x1f80;
+    for (int i = 0; i < 16; i++)
+        for (int j = 0; j < 4; j++) {
+            uint64_t v = rnd64();
+            memcpy(s.ymm[i] + 8 * j, &v, 8);
+        }
+    for (int i = 0; i < k; i++) {
+        unsigned w = (unsigned)rnd(24);
+        kind[i] = w < 4 ? 1 : w == 4 ? 2 : 0;
+        if (w < 3) item[i][0] = (uint8_t)(0x70 | rnd(16)), len[i] = 2; /* jcc */
+        else if (w == 3) item[i][0] = 0xeb, len[i] = 2;                /* jmp */
+        else if (w == 4) item[i][0] = 0xe8, len[i] = 5;                /* call */
+        else if (w == 5) item[i][0] = 0xc3, len[i] = 1;                /* ret, to wherever the stack says */
+        else len[i] = emit(&pats[w < 22 ? rnd((unsigned)nint) : rnd((unsigned)npat)], item[i], &s);
+    }
+    for (int i = 0; i < k; i++) at[i] = n, n += len[i];
+    at[k] = n;
+    memset(code, 0, sizeof code);
+    for (int i = 0; i < k; i++) {
+        int to = i + 1 + (int)rnd(3);
+        int32_t rel = at[to > k ? k : to] - at[i + 1];
+        if (kind[i] == 1) item[i][1] = (uint8_t)rel;
+        if (kind[i] == 2) memcpy(item[i] + 1, &rel, 4);
+        memcpy(code + at[i], item[i], (size_t)len[i]);
+    }
+    memcpy(code + n, "\xff\x25\0\0\0\0\0\0\0\x30\0\0\0\0", 14); /* jmp [rip]: to an address with nothing there */
+    unsigned off = (unsigned)rnd(DATA_SIZE / 64) * 64;
+    for (unsigned i = 0; i < DATA_SIZE; i++) data[i] = pool[0][(i + off) % DATA_SIZE];
+
+    memcpy(cpu.r, s.gpr, sizeof s.gpr);
+    cpu.rip = CODE, cpu.rflags = s.rflags, cpu.mxcsr = s.mxcsr;
+    memcpy(cpu.v, s.ymm, sizeof s.ymm);
+    start = cpu;
+    memcpy(guest_code, code, PAGE), jit_wrote(guest_code, PAGE);
+    int64_t took_ref, took;
+    int got_ref = seq_run(&start, data, false, &took_ref);
+    memcpy(&ref, &cpu, offsetof(Cpu, apic)), memcpy(data_ref, guest_data, DATA_SIZE);
+    memset(cpu.tlb, 0, sizeof cpu.tlb); /* (made with no translator to keep the pages of code out of them) */
+    if (got_ref < 0) return seq_skipped++, true; /* it went on and on */
+    seq_len += took_ref;
+    for (int pass = 0; pass < 2; pass++) {
+        const char *what = nullptr;
+        char buf[160];
+        if (memcmp(guest_code, code, PAGE)) memcpy(guest_code, code, PAGE), jit_wrote(guest_code, PAGE); /* it wrote on itself */
+        int got = seq_run(&start, data, true, &took);
+        if (got != got_ref) snprintf(buf, sizeof buf, "the interpreter ended in fault %d, with the translator in fault %d", got_ref, got), what = buf;
+        for (int i = 0; i < 16 && !what; i++)
+            if (cpu.r[i] != ref.r[i])
+                snprintf(buf, sizeof buf, "%s: the interpreter %llx, with the translator %llx", regname[i], (unsigned long long)ref.r[i], (unsigned long long)cpu.r[i]), what = buf;
+        if (!what && cpu.rip != ref.rip) snprintf(buf, sizeof buf, "rip: the interpreter %llx, with the translator %llx", (unsigned long long)ref.rip, (unsigned long long)cpu.rip), what = buf;
+        if (!what && cpu.rflags != ref.rflags)
+            snprintf(buf, sizeof buf, "flags: the interpreter %llx, with the translator %llx", (unsigned long long)ref.rflags, (unsigned long long)cpu.rflags), what = buf;
+        if (!what && took != took_ref) snprintf(buf, sizeof buf, "the interpreter ran %lld instructions, with the translator %lld", (long long)took_ref, (long long)took), what = buf;
+        if (!what && memcmp(&cpu.seg, &ref.seg, offsetof(Cpu, apic) - offsetof(Cpu, seg))) what = "the vector registers or the rest of the processor's state";
+        if (!what && memcmp(guest_data, data_ref, DATA_SIZE)) {
+            unsigned a = 0;
+            while (guest_data[a] == data_ref[a]) a++;
+            snprintf(buf, sizeof buf, "memory at %llx: the interpreter %02x, with the translator %02x", (unsigned long long)(DATA + a), data_ref[a], guest_data[a]), what = buf;
+        }
+        if (!what) continue;
+        failures++;
+        if (++shown > 5) return false;
+        printf("FAIL stretch %ld, %s:", round, pass ? "translations made" : "first run");
+        for (int i = 0; i < k; i++) {
+            printf(" |");
+            for (int j = 0; j < len[i]; j++) printf(" %02x", item[i][j]);
+        }
+        printf("\n  %s\n  before:", what);
+        for (int i = 0; i < 16; i++) printf(" %s %llx", regname[i], (unsigned long long)s.gpr[i]);
+        printf(" rflags %llx\n", (unsigned long long)s.rflags);
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "-jit")) with_jit = true, argc--, argv++;
     int rounds = argc > 1 ? atoi(argv[1]) : 2000, kinds_bad = 0, tried = 0;
     const char *only = argc > 3 ? argv[3] : nullptr;
     if (argc > 2) seed = strtoull(argv[2], nullptr, 0) | 1;
@@ -655,16 +778,42 @@ int main(int argc, char **argv)
         return 0;
     }
     setup();
+    if (with_jit) {
+        setenv("MICROEMU_JIT_HOT", "1", 0), setenv("MICROEMU_JIT_KILLS", "1000", 0); /* at once, and the one page of code is new every round */
+        cpus = &cpu;
+        if (!jit_init()) {
+            printf("insn: -jit skipped: built without the translator\n");
+            return 0;
+        }
+    }
     patterns();
+    int kinds_translated = 0;
+    long all_translated = 0;
     for (int i = 0; i < npat; i++) {
         if (only && !strstr(pats[i].name, only)) continue;
         int bad = 0;
-        shown = 0;
+        shown = 0, translated = 0;
         for (int r = 0; r < rounds; r++) bad += !one(&pats[i]);
         if (bad) kinds_bad++, printf("     %s: %d of %d differ\n", pats[i].name, bad, rounds);
-        tried++;
+        tried++, kinds_translated += translated != 0, all_translated += translated;
     }
-    printf("insn: %d kinds of instruction, %d rounds each: %s (%d kinds differ, %d rounds; %ld rounds faulted alike)\n", tried, rounds, kinds_bad ? "FAIL" : "ok",
+    if (with_jit && tried) {
+        printf("insn -jit: the translator's own code ran %d of the kinds, in %ld rounds; the rest it left to the interpreter\n", kinds_translated, all_translated);
+        if (!only && rounds >= 20 && kinds_translated < 100) kinds_bad++, printf("FAIL: that is not the translator being tested\n");
+    }
+    if (with_jit && (!only || !strcmp(only, "stretches"))) {
+        long nseq = 50l * rounds, bad = 0;
+        shown = 0;
+        uint64_t before = jit_count();
+        for (long r = 0; r < nseq; r++) bad += !seq(r);
+        uint64_t by = jit_count() - before;
+        printf("insn -jit: %ld stretches of instructions (%ld instructions, and of the %ld run again with the translator its own code ran %llu; %ld more stretches did not "
+               "end): %s (%ld differ from the interpreter alone)\n", nseq - seq_skipped, seq_len, 2 * seq_len, (unsigned long long)by, seq_skipped, bad ? "FAIL" : "ok", bad);
+        kinds_bad += bad != 0;
+        if (nseq >= 1000 && by < (uint64_t)seq_len / 2) kinds_bad++, printf("FAIL: that is not the translator being tested\n");
+    }
+    if (with_jit) jit_stats();
+    printf("insn%s: %d kinds of instruction, %d rounds each: %s (%d kinds differ, %d rounds; %ld rounds faulted alike)\n", with_jit ? " -jit" : "", tried, rounds, kinds_bad ? "FAIL" : "ok",
            kinds_bad, failures, faulted);
     return kinds_bad != 0;
 }

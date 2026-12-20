@@ -3,7 +3,8 @@
    there is /dev/kvm, and our own interpreter (cpu.c, vec.c, apic.c) where there is none or -emulate asks for it.
 
    usage: microemu [-m SIZE] [-smp N] [-initrd FILE] [-append "WORDS"] [-disk FILE] [-timeout SECONDS]
-                   [-emulate] [-warp] [-count] KERNEL
+                   [-emulate] [-jit] [-warp] [-count] KERNEL
+   -jit: the interpreter with the translator in front of it (jit.c; the processors are then ours, as with -emulate).
    -warp: the interpreter does not wait out the guest's idle time, and its random numbers are a fixed sequence: a run
    repeats exactly. -count: how many instructions it ran, and how fast.
    The exit status is the guest's own (micros leaves through port 0xf4), 124 after a timeout, 125 if the guest dies. */
@@ -101,8 +102,8 @@ int main(int argc, char **argv)
             opts.kernel = a;
             continue;
         }
-        if (!strcmp(a, "-emulate") || !strcmp(a, "-warp") || !strcmp(a, "-count")) {
-            *(a[1] == 'e' ? &opts.emulate : a[1] == 'w' ? &opts.warp : &opts.count) = true;
+        if (!strcmp(a, "-emulate") || !strcmp(a, "-warp") || !strcmp(a, "-count") || !strcmp(a, "-jit")) {
+            *(a[1] == 'e' ? &opts.emulate : a[1] == 'w' ? &opts.warp : a[1] == 'c' ? &opts.count : &opts.jit) = true;
             continue;
         }
         if (!v) die("%s needs a value", a);
@@ -123,7 +124,7 @@ int main(int argc, char **argv)
         i++;
     }
     if (!opts.kernel)
-        die("usage: microemu [-m SIZE] [-smp N] [-initrd FILE] [-append \"WORDS\"] [-disk FILE] [-timeout SECONDS] [-emulate] [-warp] [-count] KERNEL");
+        die("usage: microemu [-m SIZE] [-smp N] [-initrd FILE] [-append \"WORDS\"] [-disk FILE] [-timeout SECONDS] [-emulate] [-jit] [-warp] [-count] KERNEL");
     if (opts.ncpu < 1 || opts.ncpu > MAX_CPUS) die("1 to %d processors", MAX_CPUS);
     opts.mem = UP(opts.mem, 2 * MiB);
     if (opts.mem < 64 * MiB) die("at least 64M of memory");
@@ -138,6 +139,7 @@ int main(int argc, char **argv)
     pci_add(0x1b36, 0x0008, 0x060000, 0, 0, nullptr, nullptr); /* the host bridge, 00:00.0 */
     if (opts.disk) nvme_init(opts.disk);
     uart_init();
+    if (opts.jit) opts.emulate = true;
     if (!opts.emulate && access("/dev/kvm", R_OK | W_OK)) {
         fprintf(stderr, "microemu: no /dev/kvm here: the processors are our interpreter\n");
         opts.emulate = true;

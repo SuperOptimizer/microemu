@@ -21,7 +21,7 @@
 typedef struct {
     uint64_t mem; /* bytes */
     int ncpu, timeout;
-    bool emulate, warp, count; /* the processors are our interpreter; its clock skips the time nothing runs; it says how much it ran */
+    bool emulate, warp, count, jit; /* the processors are our interpreter; its clock skips the time nothing runs; it says how much it ran; the translator is in front of it */
     const char *kernel, *initrd, *cmdline, *disk;
 } Opts;
 extern Opts opts;
@@ -97,9 +97,11 @@ typedef struct {
     uint16_t sel, attr; /* attr: the descriptor's bits 40 to 55 */
 } Seg;
 typedef struct {
-    uint64_t tag, pa; /* the virtual page | 1, or 0 for none; the physical page */
+    uint64_t tag, pa; /* the virtual page | 1, or 0 for none (a device's page is never kept); the physical page */
     uint8_t *host;    /* that page as ours, or null if it is a device's */
+    uint64_t add;     /* what to add to an address in the page to have ours */
 } Tlb;
+static_assert(sizeof(Tlb) == 32); /* (translated code finds an entry by a shift) */
 #define TLB_N 256
 typedef struct {
     uint64_t m;
@@ -112,6 +114,10 @@ typedef struct {
 } Lapic;
 typedef struct Cpu {
     uint64_t r[16], rip, rflags; /* rax rcx rdx rbx rsp rbp rsi rdi r8.. */
+    /* Translated code leaves the arithmetic flags as the operation that sets them last, to be worked out when something
+       reads them: lz_op is LZ_* | size << 8 (0: rflags is whole), lz_a and lz_b its operands, lz_c the carry before it.
+       cpu_flags() makes rflags whole; the interpreter never runs without that done. */
+    uint64_t lz_op, lz_a, lz_b, lz_c;
     Seg seg[6], gdtr, idtr, tr, ldtr;
     uint64_t cr0, cr2, cr3, cr4, efer, xcr0, dr[8];
     uint64_t star, lstar, cstar, fmask, kgs_base, pat, tsc_aux, apic_base;
@@ -125,6 +131,7 @@ typedef struct Cpu {
     F80 st[8]; /* by physical number; the top of the stack is in fsw */
     Lapic apic;
     Tlb tlb[2][3][TLB_N]; /* by user, by kind of access */
+    void *jc[1024];       /* jit.c: the translated block last found at an address, by the address's low bits */
     int64_t turn, left;   /* this turn's instructions, and how many are still to run */
     uint64_t trail[32];   /* the last instructions' addresses */
     unsigned ntrail;
@@ -153,6 +160,9 @@ int cpu_run(Cpu *c, int64_t n);          /* up to n instructions; -1, or in a ba
 [[noreturn]] void cpu_unimplemented(D *d);
 [[noreturn]] void fault(Cpu *c, int vec, bool has_err, uint32_t err);
 void tlb_flush(Cpu *c);
+enum { LZ_ALU = 1 /* + add or adc sbb and sub xor cmp */, LZ_INC = 9, LZ_DEC, LZ_SHIFT /* + rol ror rcl rcr shl shr shl sar */, LZ_IMUL = 19 };
+void cpu_flags(Cpu *c);                                        /* the flags translated code left to be worked out, into rflags */
+uint64_t cpu_shift(Cpu *c, uint64_t a, uint64_t n, uint64_t k); /* a shift or rotate as the interpreter does it: k is its kind | size << 8 */
 uint64_t mem_rd(Cpu *c, uint64_t va, int n); /* n 1, 2, 4 or 8 */
 void mem_wr(Cpu *c, uint64_t va, int n, uint64_t v);
 void mem_get(Cpu *c, uint64_t va, void *buf, int n); /* up to a page */
@@ -176,5 +186,14 @@ int apic_ack(Cpu *c);         /* the interrupt it takes now: the vector */
 void emu_run(void);
 void emu_msi(uint64_t addr, uint32_t data);
 void emu_line(int irq, bool level);
+
+/* jit.c: a translator in front of the interpreter, with microc as its code generator (built in when make finds microc) */
+extern uint8_t *jit_code; /* by page of the guest's memory: translated code was made from it. Null: no translator */
+bool jit_init(void);      /* false: this microemu was built without one */
+int jit_run(Cpu *c);      /* runs translated code while there is some; then how many instructions the interpreter is to run (0: the turn is over) */
+void jit_wrote(const uint8_t *host, uint64_t len); /* the guest's memory there was changed other than by a processor's own write */
+void jit_page(uint64_t page);                      /* ... a processor is about to write to that page of memory */
+void jit_stats(void);
+uint64_t jit_count(void); /* the instructions run as translated code so far */
 
 #endif

@@ -85,6 +85,7 @@ static bool transfer(int fd, struct iovec *iov, int k, uint64_t off, bool write)
 {
     while (k) {
         ssize_t r = write ? pwritev(fd, iov, k, (off_t)off) : preadv(fd, iov, k, (off_t)off);
+        for (int i = 0; i < k && !write; i++) jit_wrote(iov[i].iov_base, iov[i].iov_len); /* (it may have been code) */
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return false;
         off += (uint64_t)r;
@@ -98,7 +99,7 @@ static uint16_t reply(const Cmd *c, const void *data, uint64_t len) /* data to t
     struct iovec iov[2];
     int k = prps(c, len, iov);
     if (k < 0) return TRANSFER_ERROR;
-    for (int i = 0; i < k; data = (const char *)data + iov[i].iov_len, i++) memcpy(iov[i].iov_base, data, iov[i].iov_len);
+    for (int i = 0; i < k; data = (const char *)data + iov[i].iov_len, i++) memcpy(iov[i].iov_base, data, iov[i].iov_len), jit_wrote(iov[i].iov_base, iov[i].iov_len);
     return 0;
 }
 
@@ -151,7 +152,7 @@ static uint16_t admin(Nvme *n, const Cmd *c, uint32_t *result)
         if (c->cdw11 >> 16 >= NQ) return VECTOR_INVALID;
         Cpl *e = c->cdw11 & 1 && !(c->prp1 & (PAGE - 1)) ? gpa(c->prp1, size * sizeof *e) : nullptr; /* one piece of memory */
         if (!e) return INVALID_FIELD;
-        memset(e, 0, size * sizeof *e);
+        memset(e, 0, size * sizeof *e), jit_wrote((uint8_t *)e, size * sizeof *e);
         *q = (Cq){.cpl = e, .size = size, .vec = c->cdw11 >> 16, .phase = 1, .irq = c->cdw11 & 2};
         return 0;
     }
@@ -214,6 +215,7 @@ static void run(Nvme *n)
             uint16_t status = id ? io(n, &c) : admin(n, &c, &result);
             if (status == NO_REPLY) continue;
             Cpl *e = &q->cpl[q->tail];
+            jit_wrote((uint8_t *)e, sizeof *e);
             e->result = result, e->rsv = 0, e->sq_head = (uint16_t)s->head, e->sq_id = (uint16_t)id, e->cid = c.cid;
             __atomic_store_n(&e->status, (uint16_t)(status << 1 | q->phase), __ATOMIC_RELEASE); /* last: this is what a guest watches */
             if (++q->tail == q->size) q->tail = 0, q->phase ^= 1;

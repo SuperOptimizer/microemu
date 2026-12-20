@@ -319,6 +319,7 @@ static void count(void)
     double s = (double)(ns_now() - began) / 1e9;
     fprintf(stderr, "microemu: %llu instructions in %.2f s, %.1f million a second; the guest's clock says %.2f s\n", (unsigned long long)ran_total, s,
             (double)ran_total / 1e6 / s, (double)vclock / 1e9);
+    if (opts.jit) jit_stats();
 }
 
 void emu_run(void)
@@ -329,6 +330,7 @@ void emu_run(void)
     if (!(cpus = calloc((size_t)opts.ncpu, sizeof *cpus))) die("no memory for the processors");
     for (int i = 0; i < opts.ncpu; i++) cpus[i].id = i, cpu_reset(&cpus[i]), cpus[i].wait_sipi = i != 0;
     for (unsigned pin = 0; pin < 24; pin++) io.entry[pin] = 1 << 16;
+    if (opts.jit && !jit_init()) die("-jit: this microemu was built without the translator (make MICROC=DIR, where microc is)");
     /* the first processor: in long mode already, on the page tables boot.c built, at the kernel's entry; the others wait,
        as on a real machine, for it to start them */
     Entry en = boot_micros(true);

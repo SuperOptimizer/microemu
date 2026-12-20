@@ -3,7 +3,7 @@
 # processors and the test disk: status 0 and "tests: all passed"; one of its programs reads the terminal, and each time
 # it asks, this types at the guest's serial port. A fault on purpose: status 1 and a report with a backtrace. A program
 # from its initrd as init: the program's own exit status, 7. The processors are KVM's where there is /dev/kvm, else
-# microemu's interpreter; EMULATE=1 asks for the interpreter anyway.
+# microemu's interpreter; EMULATE=1 asks for the interpreter anyway, JIT=1 for the interpreter with the translator.
 emu=$1 m=$2/build
 t=$(mktemp -d) || exit 1
 trap 'rm -rf "$t"' EXIT
@@ -11,7 +11,7 @@ cp "$m/disk.img" "$t/disk.img" # the tests write to it
 boot() { # NAME ARGUMENTS...: the log in $t/NAME.log, the status in $status; the guest's input is $in, or nothing
     name=$1
     shift
-    "$emu" ${EMULATE:+-emulate} -timeout "${TEST_TIMEOUT:-300}" -initrd "$m/initrd.tar" "$@" "$m/kernel.elf" < "${in:-/dev/null}" > "$t/$name.raw" 2>&1
+    "$emu" ${EMULATE:+-emulate} ${JIT:+-jit} -timeout "${TEST_TIMEOUT:-300}" -initrd "$m/initrd.tar" "$@" "$m/kernel.elf" < "${in:-/dev/null}" > "$t/$name.raw" 2>&1
     status=$?
     tr -d '\r' < "$t/$name.raw" > "$t/$name.log" # a serial port's lines end in both
 }

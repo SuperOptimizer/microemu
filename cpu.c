@@ -79,7 +79,9 @@ static void tlb_fill(Cpu *c, uint64_t va, int acc, Tlb *t)
         if (!(e & 0x20) || (acc == W && !(e & 0x40))) *p = e | 0x20 | (acc == W ? 0x40 : 0); /* accessed, dirty */
         pa = ((e & ADDR & ~span) | (va & span)) & ~0xfffull;
     }
-    t->tag = (va & ~0xfffull) | 1, t->pa = pa, t->host = gpa(pa, PAGE);
+    t->pa = pa, t->host = gpa(pa, PAGE);
+    t->tag = t->host ? (va & ~0xfffull) | 1 : 0, t->add = (uint64_t)t->host - (va & ~0xfffull);
+    if (acc == W && jit_code && t->host && jit_code[(uint64_t)(t->host - ram) >> 12]) jit_page((uint64_t)(t->host - ram) >> 12);
 }
 static inline Tlb *tlb(Cpu *c, uint64_t va, int acc)
 {
@@ -457,6 +459,22 @@ static uint64_t imul2(Cpu *c, uint64_t a, uint64_t b, int sz) /* the truncating 
     FLAGS(c, ARITH, (s != (__int128)((int64_t)(r << sh) >> sh) ? CF | OF : 0) | szp(r, sz));
     return r;
 }
+void cpu_flags(Cpu *c)
+{
+    uint64_t k = c->lz_op & 0xff;
+    int sz = (int)(c->lz_op >> 8);
+    if (!k) return;
+    c->lz_op = 0;
+    if (k < LZ_INC)
+        FLAGS(c, CF, c->lz_c & 1), alu(c, (int)(k - LZ_ALU), c->lz_a, c->lz_b, sz);
+    else if (k < LZ_SHIFT)
+        FLAGS(c, CF, c->lz_c & 1), incdec(c, c->lz_a, k == LZ_DEC, sz);
+    else if (k < LZ_IMUL)
+        shift(c, (int)(k - LZ_SHIFT), c->lz_a, (unsigned)c->lz_b, sz);
+    else
+        imul2(c, c->lz_a, c->lz_b, sz);
+}
+uint64_t cpu_shift(Cpu *c, uint64_t a, uint64_t n, uint64_t k) { return shift(c, (int)(k & 7), a, (unsigned)n, (int)(k >> 8)); }
 static inline bool cond(Cpu *c, int cc)
 {
     uint64_t f = c->rflags;
@@ -1498,14 +1516,22 @@ int cpu_run(Cpu *c, int64_t n)
     }
     while (c->left > 0) {
         bool shadow = c->shadow;
+        int k = 1;
         c->shadow = false;
         if (c->nmi_pending && !c->nmi_masked) {
             c->nmi_pending = false, c->nmi_masked = true;
             deliver(c, 2, false, 0, false, c->rip);
         } else if (c->irq && (c->rflags & IF) && !shadow)
             deliver(c, apic_ack(c), false, 0, false, c->rip);
-        c->left--;
-        exec(c);
+        if (jit_code && c->mode == 64) { /* translated code as far as it goes; then the interpreter, for as many as it says */
+            k = jit_run(c);
+            cpu_flags(c);
+        }
+        for (; k > 0 && c->left > 0 && !c->halted; k--) {
+            c->left--;
+            exec(c);
+            if (c->shadow || c->nmi_pending || (c->irq && (c->rflags & IF))) break; /* (what the top of this loop is there for) */
+        }
         if (c->halted) break;
     }
     c->jb = nullptr;
