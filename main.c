@@ -1,7 +1,11 @@
 /* microemu: a virtual machine monitor. It builds a small PC (processors, memory, a serial port) and starts a micros
-   kernel in it directly, by micros' boot protocol, with no firmware. The processors are Linux's KVM for now.
+   kernel in it directly, by micros' boot protocol, with no firmware. The processors are Linux's KVM (kvm.c) where
+   there is /dev/kvm, and our own interpreter (cpu.c, vec.c, apic.c) where there is none or -emulate asks for it.
 
-   usage: microemu [-m SIZE] [-smp N] [-initrd FILE] [-append "WORDS"] [-disk FILE] [-timeout SECONDS] KERNEL
+   usage: microemu [-m SIZE] [-smp N] [-initrd FILE] [-append "WORDS"] [-disk FILE] [-timeout SECONDS]
+                   [-emulate] [-warp] [-count] KERNEL
+   -warp: the interpreter does not wait out the guest's idle time, and its random numbers are a fixed sequence: a run
+   repeats exactly. -count: how many instructions it ran, and how fast.
    The exit status is the guest's own (micros leaves through port 0xf4), 124 after a timeout, 125 if the guest dies. */
 #include <errno.h>
 #include <fcntl.h>
@@ -53,6 +57,21 @@ void *gpa(uint64_t pa, uint64_t len)
     return nullptr;
 }
 
+void irq_msi(uint64_t addr, uint32_t data)
+{
+    if (opts.emulate)
+        emu_msi(addr, data);
+    else
+        kvm_msi(addr, data);
+}
+void irq_line(int irq, bool level)
+{
+    if (opts.emulate)
+        emu_line(irq, level);
+    else
+        kvm_line(irq, level);
+}
+
 static uint64_t size_arg(const char *s)
 {
     char *end;
@@ -82,6 +101,10 @@ int main(int argc, char **argv)
             opts.kernel = a;
             continue;
         }
+        if (!strcmp(a, "-emulate") || !strcmp(a, "-warp") || !strcmp(a, "-count")) {
+            *(a[1] == 'e' ? &opts.emulate : a[1] == 'w' ? &opts.warp : &opts.count) = true;
+            continue;
+        }
         if (!v) die("%s needs a value", a);
         if (!strcmp(a, "-m"))
             opts.mem = size_arg(v);
@@ -99,7 +122,8 @@ int main(int argc, char **argv)
             die("unknown option %s", a);
         i++;
     }
-    if (!opts.kernel) die("usage: microemu [-m SIZE] [-smp N] [-initrd FILE] [-append \"WORDS\"] [-disk FILE] [-timeout SECONDS] KERNEL");
+    if (!opts.kernel)
+        die("usage: microemu [-m SIZE] [-smp N] [-initrd FILE] [-append \"WORDS\"] [-disk FILE] [-timeout SECONDS] [-emulate] [-warp] [-count] KERNEL");
     if (opts.ncpu < 1 || opts.ncpu > MAX_CPUS) die("1 to %d processors", MAX_CPUS);
     opts.mem = UP(opts.mem, 2 * MiB);
     if (opts.mem < 64 * MiB) die("at least 64M of memory");
@@ -114,5 +138,12 @@ int main(int argc, char **argv)
     pci_add(0x1b36, 0x0008, 0x060000, 0, 0, nullptr, nullptr); /* the host bridge, 00:00.0 */
     if (opts.disk) nvme_init(opts.disk);
     uart_init();
-    kvm_run();
+    if (!opts.emulate && access("/dev/kvm", R_OK | W_OK)) {
+        fprintf(stderr, "microemu: no /dev/kvm here: the processors are our interpreter\n");
+        opts.emulate = true;
+    }
+    if (opts.emulate)
+        emu_run();
+    else
+        kvm_run();
 }

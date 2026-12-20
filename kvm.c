@@ -20,7 +20,7 @@ typedef struct {
     pthread_t thread;
 } Vcpu;
 static int kvm, vm;
-static Vcpu cpus[MAX_CPUS];
+static Vcpu vcpus[MAX_CPUS];
 static struct kvm_cpuid2 *cpuid; /* what every processor reports, but for its own number */
 
 static struct kvm_cpuid_entry2 *leaf(uint32_t fn, uint32_t idx)
@@ -66,7 +66,7 @@ static void cpuid_init(int cpu_fd)
     if (ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_DEADLINE_TIMER) > 0) e->ecx |= 1u << 24;
     if (opts.ncpu > 1) e->edx |= 1u << 28;
     e->ebx = (e->ebx & 0xff00ffff) | (uint32_t)MIN(opts.ncpu, 255) << 16;
-    /* topology: every processor a core of one package; its number is its x2APIC id (cpu_start puts it in) */
+    /* topology: every processor a core of one package; its number is its x2APIC id (vcpu_start puts it in) */
     uint32_t shift = 0;
     while ((1 << shift) < opts.ncpu) shift++;
     for (uint32_t i = 0; i < cpuid->nent;)
@@ -85,7 +85,7 @@ static void cpuid_init(int cpu_fd)
     *leaf_add(0x40000010, 0) = (struct kvm_cpuid_entry2){.function = 0x40000010, .eax = tsc_khz(cpu_fd), .ebx = 1000000};
 }
 
-static void cpu_start(Vcpu *c, Entry en)
+static void vcpu_start(Vcpu *c, Entry en)
 {
     for (uint32_t i = 0; i < cpuid->nent; i++) {
         struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
@@ -113,7 +113,7 @@ static void cpu_start(Vcpu *c, Entry en)
     if (ioctl(c->fd, KVM_SET_REGS, &r)) die("KVM_SET_REGS: %s", strerror(errno));
 }
 
-[[noreturn]] static void cpu_dead(Vcpu *c, const char *why)
+[[noreturn]] static void vcpu_dead(Vcpu *c, const char *why)
 {
     struct kvm_regs r = {0};
     struct kvm_sregs s = {0};
@@ -132,7 +132,7 @@ static void *cpu_thread(void *arg)
         if (ioctl(c->fd, KVM_RUN, 0)) {
             if (errno == EINTR || errno == EAGAIN) continue;
             snprintf(why, sizeof why, "KVM_RUN: %s", strerror(errno));
-            cpu_dead(c, why);
+            vcpu_dead(c, why);
         }
         switch (run->exit_reason) {
         case KVM_EXIT_IO:
@@ -147,27 +147,27 @@ static void *cpu_thread(void *arg)
             pthread_mutex_unlock(&dev_lock);
             break;
         case KVM_EXIT_HLT: break; /* KVM's APIC keeps halted processors itself; one that gets here just goes back */
-        case KVM_EXIT_SHUTDOWN: cpu_dead(c, "the guest faulted with no way to handle it (triple fault)");
+        case KVM_EXIT_SHUTDOWN: vcpu_dead(c, "the guest faulted with no way to handle it (triple fault)");
         case KVM_EXIT_FAIL_ENTRY:
             snprintf(why, sizeof why, "the processor refused the guest's state (%llx)", (unsigned long long)run->fail_entry.hardware_entry_failure_reason);
-            cpu_dead(c, why);
+            vcpu_dead(c, why);
         case KVM_EXIT_INTERNAL_ERROR:
             snprintf(why, sizeof why, "KVM internal error %u", run->internal.suberror);
-            cpu_dead(c, why);
+            vcpu_dead(c, why);
         default:
             snprintf(why, sizeof why, "an exit we do not handle (%u)", run->exit_reason);
-            cpu_dead(c, why);
+            vcpu_dead(c, why);
         }
     }
 }
 
-void irq_msi(uint64_t addr, uint32_t data)
+void kvm_msi(uint64_t addr, uint32_t data)
 {
     struct kvm_msi m = {.address_lo = (uint32_t)addr, .address_hi = (uint32_t)(addr >> 32), .data = data};
     ioctl(vm, KVM_SIGNAL_MSI, &m);
 }
 
-void irq_line(int irq, bool level)
+void kvm_line(int irq, bool level)
 {
     struct kvm_irq_level l = {.irq = (uint32_t)irq, .level = level};
     if (vm) ioctl(vm, KVM_IRQ_LINE, &l);
@@ -189,16 +189,16 @@ void kvm_run(void)
         die("KVM_SET_USER_MEMORY_REGION: %s", strerror(errno));
     int run_size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
     for (int i = 0; i < opts.ncpu; i++) {
-        Vcpu *c = &cpus[i];
+        Vcpu *c = &vcpus[i];
         c->id = i;
         if ((c->fd = ioctl(vm, KVM_CREATE_VCPU, i)) < 0) die("KVM_CREATE_VCPU: %s", strerror(errno));
         if ((c->run = mmap(nullptr, (size_t)run_size, PROT_READ | PROT_WRITE, MAP_SHARED, c->fd, 0)) == MAP_FAILED) die("mmap of a processor: %s", strerror(errno));
     }
-    cpuid_init(cpus[0].fd);
+    cpuid_init(vcpus[0].fd);
     struct kvm_cpuid_entry2 *ext = leaf(0x80000001, 0);
     Entry en = boot_micros(ext && (ext->edx >> 26 & 1));
-    for (int i = 0; i < opts.ncpu; i++) cpu_start(&cpus[i], en);
+    for (int i = 0; i < opts.ncpu; i++) vcpu_start(&vcpus[i], en);
     for (int i = 1; i < opts.ncpu; i++)
-        if (pthread_create(&cpus[i].thread, nullptr, cpu_thread, &cpus[i])) die("no thread for processor %d", i);
-    cpu_thread(&cpus[0]);
+        if (pthread_create(&vcpus[i].thread, nullptr, cpu_thread, &vcpus[i])) die("no thread for processor %d", i);
+    cpu_thread(&vcpus[0]);
 }
