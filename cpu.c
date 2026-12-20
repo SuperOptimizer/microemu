@@ -465,10 +465,10 @@ void cpu_flags(Cpu *c)
     int sz = (int)(c->lz_op >> 8);
     if (!k) return;
     c->lz_op = 0;
-    if (k < LZ_INC)
-        FLAGS(c, CF, c->lz_c & 1), alu(c, (int)(k - LZ_ALU), c->lz_a, c->lz_b, sz);
+    if (k <= LZ_DEC)
+        incdec(c, c->lz_a, k == LZ_DEC, sz);
     else if (k < LZ_SHIFT)
-        FLAGS(c, CF, c->lz_c & 1), incdec(c, c->lz_a, k == LZ_DEC, sz);
+        FLAGS(c, CF, c->lz_c & 1), alu(c, (int)(k - LZ_ALU), c->lz_a, c->lz_b, sz);
     else if (k < LZ_IMUL)
         shift(c, (int)(k - LZ_SHIFT), c->lz_a, (unsigned)c->lz_b, sz);
     else

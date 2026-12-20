@@ -44,8 +44,10 @@ them everything else is built all the same and `-jit` says what is missing.
   Not there, and reported with the instruction's bytes if a guest wants them: MMX, the horizontal adds, dot products,
   `mpsadbw`, masked moves, gathers, `vtestps`, `phminposuw`, BCD arithmetic, compact `xsave`, AVX-512, 16-bit and
   32-bit programs, tasks, call gates, debug registers.
-- **Processors, translated** (`jit.c`, `-jit`): guest code that has run 8 times is turned, a basic block at a time,
-  into host code and run in the interpreter's place. microemu has no code generator of its own for this: a block is
+- **Processors, translated** (`jit.c`, `-jit`): guest code that has run 8 times is turned, a block at a time, into
+  host code and run in the interpreter's place. A block is a path of up to 48 instructions through one page of code:
+  past conditional jumps forward (taken, they leave it), through jumps and calls inside the page, and round again
+  without leaving if it jumps back to its own start. microemu has no code generator of its own for this: a block is
   built as microc's intermediate representation (its SSA form) and goes through microc's optimiser, register
   allocator and x86-64 back end, compiled into microemu as a library, straight into memory that is then called. It
   translates the instructions compiled integer code is made of (moves, arithmetic and logic, shifts, comparisons, the
@@ -81,12 +83,13 @@ host; twice under `-warp`, the two logs and instruction counts are the same.
 **The translator.** `make insn` again with it in front of the interpreter (`insn -jit`): the same 859 kinds, 20,000
 rounds each against the host's processor; its own code runs 196 of them (the rest, and whatever touches a page it
 has no translation for, are the interpreter's as designed) and agrees every time. Then a million random stretches of 2
-to 15 instructions with conditional jumps, calls and returns among them, each run by the interpreter alone and twice
-with the translator: registers, flags, memory, the fault that ends the stretch and the number of instructions it took
-are the same every time. `make same`: micros's self tests under `-warp` by the interpreter and with the translator
-write the same log to the character (the kernel's times included) and take the same 965,336,498 instructions; 97.6%
-of them run as translated code, about 9,600 blocks, and the run takes about 4 s where the interpreter takes about 16
-(220 to 300 million instructions a second against 54 to 68). `make test JIT=1`: the whole suite passes with it, typed keys, the deliberate
+to 15 instructions with conditional jumps forward and back, calls and returns among them, each run by the
+interpreter alone and twice with the translator: registers, flags, memory, the fault that ends the stretch (or where
+it is after 700 instructions, if it loops) and the number of instructions it took are the same every time.
+`make same`: micros's self tests under `-warp` by the interpreter and with the translator write the same log to the
+character (the kernel's times included) and take the same 965,336,498 instructions; 97.6% of them run as translated
+code, about 6,500 blocks, and the run takes 2.2 to 3.2 s where the interpreter takes 15 to 18 (300 to 430 million
+instructions a second against 54 to 68). `make test JIT=1`: the whole suite passes with it, typed keys, the deliberate
 fault and the program's exit status too.
 
 **KVM.** `make nested`, which is `make test` inside a Linux guest (Ubuntu's 7.0 kernel and its KVM) on QEMU 8.2's emulated AMD
@@ -115,8 +118,9 @@ allocated before it.
 
 ## Next
 A network card and a second kind of disk; disk commands off the processor threads; the translator's blocks joined to
-each other and made longer (they average three instructions, and each returns to a lookup before the next), and vector moves
-translated; and micros's own hypervisor under the same machine model, so this runs on micros and not only on Linux.
+each other (each still returns to a lookup before the next: joining them wants a jump between functions, which
+microc's IR does not have), loops of more than one block, and vector moves translated; and micros's own hypervisor
+under the same machine model, so this runs on micros and not only on Linux.
 
 ## Layout
     emu.h        one header

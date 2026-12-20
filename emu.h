@@ -115,8 +115,9 @@ typedef struct {
 typedef struct Cpu {
     uint64_t r[16], rip, rflags; /* rax rcx rdx rbx rsp rbp rsi rdi r8.. */
     /* Translated code leaves the arithmetic flags as the operation that sets them last, to be worked out when something
-       reads them: lz_op is LZ_* | size << 8 (0: rflags is whole), lz_a and lz_b its operands, lz_c the carry before it.
-       cpu_flags() makes rflags whole; the interpreter never runs without that done. */
+       reads them: lz_op is LZ_* | size << 8 (0: rflags is whole), lz_a and lz_b its operands, lz_c the carry that went
+       into an adc or sbb. An inc or dec does not change the carry, so with one of those here rflags' carry is already
+       the guest's. cpu_flags() makes rflags whole; the interpreter never runs without that done. */
     uint64_t lz_op, lz_a, lz_b, lz_c;
     Seg seg[6], gdtr, idtr, tr, ldtr;
     uint64_t cr0, cr2, cr3, cr4, efer, xcr0, dr[8];
@@ -160,7 +161,7 @@ int cpu_run(Cpu *c, int64_t n);          /* up to n instructions; -1, or in a ba
 [[noreturn]] void cpu_unimplemented(D *d);
 [[noreturn]] void fault(Cpu *c, int vec, bool has_err, uint32_t err);
 void tlb_flush(Cpu *c);
-enum { LZ_ALU = 1 /* + add or adc sbb and sub xor cmp */, LZ_INC = 9, LZ_DEC, LZ_SHIFT /* + rol ror rcl rcr shl shr shl sar */, LZ_IMUL = 19 };
+enum { LZ_INC = 1, LZ_DEC, LZ_ALU /* + add or adc sbb and sub xor cmp */, LZ_SHIFT = 11 /* + rol ror rcl rcr shl shr shl sar */, LZ_IMUL = 19 };
 void cpu_flags(Cpu *c);                                        /* the flags translated code left to be worked out, into rflags */
 uint64_t cpu_shift(Cpu *c, uint64_t a, uint64_t n, uint64_t k); /* a shift or rotate as the interpreter does it: k is its kind | size << 8 */
 uint64_t mem_rd(Cpu *c, uint64_t va, int n); /* n 1, 2, 4 or 8 */

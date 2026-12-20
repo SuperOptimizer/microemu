@@ -660,11 +660,12 @@ static bool one(const Pat *p)
 }
 
 /* The translator against the interpreter alone. A stretch of several instructions, most of them of the kinds compiled
-   code is made of, with jumps and calls over some of them (the jumps by the flags), is run three times from one start:
-   by the interpreter, then twice with the translator in front of it, which the second time finds its translations made
-   and the interpreter's tables full. Each runs until it faults (the stretch ends in a jump to nowhere). The registers,
-   the flags, memory, the fault and the number of instructions it took must come out the same. */
-enum { BUDGET = 4096 };
+   code is made of, with jumps and calls over some of them and jumps back (the jumps by the flags), is run three times
+   from one start: by the interpreter, then twice with the translator in front of it, which the second time finds its
+   translations made and the interpreter's tables full. Each runs until it faults (the stretch ends in a jump to
+   nowhere) or has run BUDGET instructions, as a loop in it may. The registers, the flags, memory, the fault and the
+   number of instructions it took must come out the same. */
+enum { BUDGET = 700 };
 static long seq_skipped, seq_len;
 static int seq_run(const Cpu *start, const uint8_t *data, bool jit, int64_t *took)
 {
@@ -696,6 +697,7 @@ static bool seq(long round)
     for (int i = 0; i < k; i++) {
         unsigned w = (unsigned)rnd(24);
         kind[i] = w < 4 ? 1 : w == 4 ? 2 : 0;
+        if (w < 3 && !rnd(4)) kind[i] = 3;                            /* ... back, to here or up to three before */
         if (w < 3) item[i][0] = (uint8_t)(0x70 | rnd(16)), len[i] = 2; /* jcc */
         else if (w == 3) item[i][0] = 0xeb, len[i] = 2;                /* jmp */
         else if (w == 4) item[i][0] = 0xe8, len[i] = 5;                /* call */
@@ -706,9 +708,9 @@ static bool seq(long round)
     at[k] = n;
     memset(code, 0, sizeof code);
     for (int i = 0; i < k; i++) {
-        int to = i + 1 + (int)rnd(3);
-        int32_t rel = at[to > k ? k : to] - at[i + 1];
-        if (kind[i] == 1) item[i][1] = (uint8_t)rel;
+        int to = kind[i] == 3 ? i - (int)rnd(4) : i + 1 + (int)rnd(3);
+        int32_t rel = at[to > k ? k : to < 0 ? 0 : to] - at[i + 1];
+        if (kind[i] == 1 || kind[i] == 3) item[i][1] = (uint8_t)rel;
         if (kind[i] == 2) memcpy(item[i] + 1, &rel, 4);
         memcpy(code + at[i], item[i], (size_t)len[i]);
     }
@@ -725,7 +727,7 @@ static bool seq(long round)
     int got_ref = seq_run(&start, data, false, &took_ref);
     memcpy(&ref, &cpu, offsetof(Cpu, apic)), memcpy(data_ref, guest_data, DATA_SIZE);
     memset(cpu.tlb, 0, sizeof cpu.tlb); /* (made with no translator to keep the pages of code out of them) */
-    if (got_ref < 0) return seq_skipped++, true; /* it went on and on */
+    seq_skipped += got_ref < 0; /* it went on and on: then where it was after BUDGET instructions is compared */
     seq_len += took_ref;
     for (int pass = 0; pass < 2; pass++) {
         const char *what = nullptr;
@@ -807,8 +809,8 @@ int main(int argc, char **argv)
         uint64_t before = jit_count();
         for (long r = 0; r < nseq; r++) bad += !seq(r);
         uint64_t by = jit_count() - before;
-        printf("insn -jit: %ld stretches of instructions (%ld instructions, and of the %ld run again with the translator its own code ran %llu; %ld more stretches did not "
-               "end): %s (%ld differ from the interpreter alone)\n", nseq - seq_skipped, seq_len, 2 * seq_len, (unsigned long long)by, seq_skipped, bad ? "FAIL" : "ok", bad);
+        printf("insn -jit: %ld stretches of instructions (%ld instructions, and of the %ld run again with the translator its own code ran %llu; %ld of the stretches "
+               "were stopped in a loop): %s (%ld differ from the interpreter alone)\n", nseq, seq_len, 2 * seq_len, (unsigned long long)by, seq_skipped, bad ? "FAIL" : "ok", bad);
         kinds_bad += bad != 0;
         if (nseq >= 1000 && by < (uint64_t)seq_len / 2) kinds_bad++, printf("FAIL: that is not the translator being tested\n");
     }

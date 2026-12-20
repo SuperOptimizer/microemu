@@ -20,6 +20,11 @@
    comparisons, the stack, calls, returns and jumps, conditional moves and sets. No vector code, no string
    instructions, nothing privileged: those are the interpreter's.
 
+   A block is not quite a basic block: it goes on past a conditional jump forward (taken, the jump is one more way out)
+   and through jumps forward and calls inside its page, up to MAXI instructions, and when it jumps to its own start it
+   goes round again without leaving. That is because the way from one block to the next is long (back here, a lookup,
+   a call) and microc's functions cannot jump into each other.
+
    A block is found by where its first byte is in the guest's memory, the address it runs at, and whether it runs as a
    program: one translation serves every address space that maps it there. Code changes: a page that blocks were found
    in is kept out of the write table, so a write to it comes to the interpreter, which calls jit_page(), and what is
@@ -199,10 +204,18 @@ static bool decode(const uint8_t *p, const uint8_t *end, uint64_t ip, G *g) /* f
     g->next = ip + (uint64_t)(p - p0);
     return true;
 }
-static bool ends(const G *g) /* control goes elsewhere after it */
+/* A block is a path through one page of the guest's code, from start. at(): the instruction at ip, if the path may go
+   there. onward(): where the path goes after the instruction g, or 0 if the block ends with it. After a conditional
+   jump forward it goes on below the jump (the jump taken is one more way out of the block); a jump forward or a call
+   is followed if it stays in the page. A jump back ends it, so no loop is followed round. */
+static bool at(const uint8_t *page, uint64_t start, uint64_t ip, G *g) { return !((ip ^ start) >> 12) && decode(page + (ip & 0xfff), page + PAGE, ip, g); }
+static uint64_t onward(const G *g, uint64_t start)
 {
-    return (g->op >= 0x70 && g->op <= 0x7f) || g->op == 0xc2 || g->op == 0xc3 || g->op == 0xe8 || g->op == 0xe9 || g->op == 0xeb ||
-           (g->op >= 0x180 && g->op <= 0x18f) || (g->op == 0xff && ((g->reg & 7) == 2 || (g->reg & 7) == 4));
+    uint64_t to = g->next + (uint64_t)g->imm;
+    if ((g->op >= 0x70 && g->op <= 0x7f) || (g->op >= 0x180 && g->op <= 0x18f)) return g->imm > 0 ? g->next : 0;
+    if (g->op == 0xe9 || g->op == 0xeb) return to > g->ip && !((to ^ start) >> 12) ? to : 0;
+    if (g->op == 0xe8) return !((to ^ start) >> 12) ? to : 0;
+    return g->op == 0xc2 || g->op == 0xc3 || (g->op == 0xff && ((g->reg & 7) == 2 || (g->reg & 7) == 4)) ? 0 : g->next;
 }
 
 /* The block being built. Values are microc's: numbers of instructions in F. */
@@ -214,8 +227,11 @@ static uint32_t have, dirty; /* which of rv are set; which differ from the Cpu's
 enum { FK_UNKNOWN, FK_NONE, FK_ALU, FK_INC, FK_DEC, FK_SHIFT, FK_IMUL };
 static struct {
     int kind, op, sz; /* FK_UNKNOWN: whatever the Cpu holds; FK_NONE: rflags itself; else the operation that set them last */
-    u32 a, b, c, r;   /* its operands, the carry that went in, its result */
+    u32 a, b, c, r;   /* its operands, the carry that went in (after an inc or dec: the carry, or 0 if that is rflags' own), its result */
 } fd;
+static uint64_t blk_start; /* the block's first address; */
+static int blk_n;          /* how many instructions it has at most; */
+static u32 blk_head;       /* and where its code starts, to which it may go back */
 static bool fl_dirty; /* fd is newer than what the Cpu holds */
 static int ndone;     /* instructions of the block finished so far */
 static bool as_user;
@@ -261,8 +277,14 @@ static void rset(const G *g, int r, int sz, u32 v)
 static void lz_store(void)
 {
     uint64_t k = fd.kind == FK_ALU ? LZ_ALU + (unsigned)fd.op : fd.kind == FK_INC ? LZ_INC : fd.kind == FK_DEC ? LZ_DEC : fd.kind == FK_SHIFT ? LZ_SHIFT + (unsigned)fd.op : LZ_IMUL;
-    st64(fld(offsetof(Cpu, lz_op)), K(k | (uint64_t)fd.sz << 8));
-    st64(fld(offsetof(Cpu, lz_a)), fd.a), st64(fld(offsetof(Cpu, lz_b)), fd.b), st64(fld(offsetof(Cpu, lz_c)), fd.c);
+    st64(fld(offsetof(Cpu, lz_op)), K(k | (uint64_t)fd.sz << 8)), st64(fld(offsetof(Cpu, lz_a)), fd.a);
+    if (fd.kind == FK_INC || fd.kind == FK_DEC) {
+        u32 fl = fld(offsetof(Cpu, rflags));
+        if (fd.c) st64(fl, I(OP_OR, I(OP_AND, ld64(fl), K(~(uint64_t)CF)), fd.c)); /* the carry it kept goes where cpu_flags() looks for it */
+        return;
+    }
+    st64(fld(offsetof(Cpu, lz_b)), fd.b);
+    if (fd.kind == FK_ALU && (fd.op == 2 || fd.op == 3)) st64(fld(offsetof(Cpu, lz_c)), fd.c);
 }
 static void out(int code, int n)
 {
@@ -276,6 +298,20 @@ static void out(int code, int n)
     ir_ret(F, K4((uint32_t)code));
 }
 static void go(u32 rip, int code, int n) { st64(fld(offsetof(Cpu, rip)), rip), out(code, n); }
+/* The block jumps to its own start: round again without leaving, if the turn has room for all of it once more. What it
+   changed is in the Cpu by then, and the code from blk_head on takes it from there as it did the first time. */
+static void again(int n)
+{
+    u32 leftp = fld(offsetof(Cpu, left)), away = ir_new_block(F), left;
+    for (int r = 0; r < 16; r++)
+        if (dirty >> r & 1) st64(fld(offsetof(Cpu, r) + 8 * (size_t)r), rv[r]);
+    if (fl_dirty) lz_store();
+    st64(leftp, left = I(OP_SUB, ld64(leftp), K((uint64_t)n)));
+    ir_br(F, cmp(OP_SLT, left, K((uint64_t)blk_n)), away, blk_head);
+    F->cur = away;
+    st64(fld(offsetof(Cpu, rip)), K(blk_start));
+    ir_ret(F, K4(0));
+}
 
 /* Memory: ours for n bytes of the guest's at va, by the interpreter's table for that kind of access. Where the table
    does not have the page, the block ends before the instruction g. */
@@ -325,7 +361,7 @@ static void rm_put(const G *g, const Rm *o, int sz, u32 v)
 /* The flags. */
 static void fl_set(int kind, int op, int sz, u32 a, u32 b, u32 c, u32 r)
 {
-    fd.kind = kind, fd.op = op, fd.sz = sz, fd.a = a, fd.b = b ? b : K(0), fd.c = c ? c : K(0), fd.r = r;
+    fd.kind = kind, fd.op = op, fd.sz = sz, fd.a = a, fd.b = b ? b : K(0), fd.c = c || kind == FK_INC || kind == FK_DEC ? c : K(0), fd.r = r;
     fl_dirty = true;
 }
 static void fl_sync(void) /* rflags whole, in the Cpu */
@@ -346,7 +382,7 @@ static u32 cond(int cc) /* a condition code as 0 or 1 (32 bits): from the last o
     case 0: v = logic ? K4(0) : 0; break;
     case 1:
         v = sub ? cmp(OP_ULT, zx(fd.a, sz), zx(fd.b, sz)) : add ? cmp(OP_ULT, zx(fd.r, sz), zx(fd.a, sz)) : logic ? K4(0) :
-            fd.kind == FK_INC || fd.kind == FK_DEC ? cmp(OP_NE, fd.c, K(0)) : 0;
+            fd.kind == FK_INC || fd.kind == FK_DEC ? (fd.c ? cmp(OP_NE, fd.c, K(0)) : flag(CF)) : 0;
         break;
     case 2: v = sub ? cmp(OP_EQ, zx(fd.a, sz), zx(fd.b, sz)) : res ? cmp(OP_EQ, zx(fd.r, sz), K(0)) : 0; break;
     case 3: v = sub ? cmp(OP_ULE, zx(fd.a, sz), zx(fd.b, sz)) : logic ? cmp(OP_EQ, zx(fd.r, sz), K(0)) : 0; break;
@@ -367,15 +403,34 @@ static u32 cond(int cc) /* a condition code as 0 or 1 (32 bits): from the last o
     return cc & 1 ? cmp(OP_EQ, v, K4(0)) : v;
 }
 
+/* The carry as it stands, for an inc or dec to keep: a value, or 0 if rflags' own is it. It is that with rflags whole
+   and after an inc or dec, also one the Cpu still holds to be worked out; whatever else the Cpu holds is worked out. */
+static u32 carry(void)
+{
+    if (fd.kind == FK_INC || fd.kind == FK_DEC) return fd.c;
+    if (fd.kind == FK_UNKNOWN) {
+        u32 slow = ir_new_block(F), on = ir_new_block(F);
+        ir_br(F, cmp(OP_ULE, I(OP_AND, ld64(fld(offsetof(Cpu, lz_op))), K(0xff)), K(LZ_DEC)), on, slow);
+        F->cur = slow;
+        call(cpu_flags, IT_VOID, &CP, 1);
+        ir_jmp(F, on);
+        F->cur = on;
+        return 0;
+    }
+    if (fd.kind == FK_NONE) return 0;
+    u32 v = up64(cond(2));
+    return fd.kind == FK_NONE ? 0 : v;
+}
 static void push(const G *g, u32 v)
 {
     u32 sp = I(OP_SUB, creg(4), K(8));
     pstore(hostp(g, sp, 8, W), 8, v);
     wreg(4, sp);
 }
-/* One instruction into the block. Nothing of the guest's is changed (rv, fd) before the last place the block may end
-   in it (hostp), so the interpreter can do the whole instruction over. True: the block ended with it. */
-static bool xlate(const G *g)
+/* One instruction into the block; to is where the block goes on after it, or 0 if it ends with it. Nothing of the
+   guest's is changed (rv, fd) before the last place the block may be left in it (hostp), so the interpreter can do the
+   whole instruction over. True: the block ended with it. */
+static bool xlate(const G *g, uint64_t to)
 {
     uint32_t op = g->op;
     int sz = g->sz, k = g->reg & 7, r = (int)((op & 7) | (g->rex & 1) << 3);
@@ -418,6 +473,23 @@ static bool xlate(const G *g)
         rset(g, g->reg, sz, v), fl_set(FK_IMUL, 0, sz, a, b, 0, v);
         return false;
     case 0x70 ... 0x7f: case 0x180 ... 0x18f:
+        if (to) { /* on below it; the jump taken leaves */
+            u32 taken = ir_new_block(F), below = ir_new_block(F);
+            ir_br(F, cond((int)(op & 15)), taken, below);
+            F->cur = taken;
+            go(K(g->next + (uint64_t)g->imm), 0, ndone + 1);
+            F->cur = below;
+            return false;
+        }
+        if (g->next + (uint64_t)g->imm == blk_start) { /* a loop of one block */
+            u32 back = ir_new_block(F), below = ir_new_block(F);
+            ir_br(F, cond((int)(op & 15)), back, below);
+            F->cur = back;
+            again(ndone + 1);
+            F->cur = below;
+            go(next, 0, ndone + 1);
+            return true;
+        }
         go(sel(cond((int)(op & 15)), K(g->next + (uint64_t)g->imm), next), 0, ndone + 1);
         return true;
     case 0x86: case 0x87: a = rget(g, g->reg, sz), b = rget(g, g->rm, sz), rset(g, g->reg, sz, b), rset(g, g->rm, sz, a); return false;
@@ -451,7 +523,11 @@ static bool xlate(const G *g)
         return true;
     case 0xc9: a = creg(5), v = pload(hostp(g, a, 8, R), 8), wreg(4, I(OP_ADD, a, K(8))), wreg(5, v); return false; /* leave */
     case 0xe8: push(g, next); [[fallthrough]];
-    case 0xe9: case 0xeb: go(K(g->next + (uint64_t)g->imm), 0, ndone + 1); return true;
+    case 0xe9: case 0xeb:
+        if (to) return false;
+        if (g->next + (uint64_t)g->imm == blk_start) again(ndone + 1);
+        else go(K(g->next + (uint64_t)g->imm), 0, ndone + 1);
+        return true;
     case 0xf6: case 0xf7:
         o = rm_open(g, sz, k < 2 ? R : W), a = rm_get(g, &o, sz);
         if (k < 2) b = K((uint64_t)g->imm), fl_set(FK_ALU, 4, sz, a, b, 0, I(OP_AND, a, b)); /* test */
@@ -460,7 +536,7 @@ static bool xlate(const G *g)
         return false;
     case 0xfe: case 0xff:
         if (k < 2) { /* inc, dec: the carry stays */
-            o = rm_open(g, sz, W), a = rm_get(g, &o, sz), c = up64(cond(2));
+            o = rm_open(g, sz, W), a = rm_get(g, &o, sz), c = carry();
             v = I(k ? OP_SUB : OP_ADD, a, K(1));
             rm_put(g, &o, sz, v), fl_set(k ? FK_DEC : FK_INC, 0, sz, a, 0, c, v);
             return false;
@@ -492,7 +568,6 @@ static void forget(void) /* every translation, and the room they took */
 }
 static void translate(Tb *tb, const uint8_t *page)
 {
-    const uint8_t *p = page + (tb->rip & 0xfff), *end = page + PAGE;
     uint64_t ip = tb->rip;
     bool ended = false;
     G g;
@@ -503,8 +578,15 @@ static void translate(Tb *tb, const uint8_t *page)
     O->sec[SEC_TEXT].len = 0, O->nrel[SEC_TEXT] = 0;
     opt_obj = O, ir_loc = 0, ir_mem_flags = IF_PUN; /* (the guest's memory is read as any type) */
     CP = ir_add_param(F, IT_I64);
+    blk_start = tb->rip, blk_n = tb->n, blk_head = ir_new_block(F);
+    ir_jmp(F, blk_head);
+    F->cur = blk_head;
     have = dirty = 0, fd.kind = FK_UNKNOWN, fl_dirty = false, ndone = 0, as_user = tb->user;
-    for (; n < MAXI && !ended && decode(p, end, ip, &g); n++, ndone++) ended = xlate(&g), p += g.next - ip, ip = g.next;
+    for (uint64_t to; n < MAXI && !ended && at(page, tb->rip, ip, &g); n++, ndone++) {
+        to = onward(&g, tb->rip);
+        if (xlate(&g, to) != !to) die("jit: a block that ends and goes on (%x)", g.op);
+        ended = !to, ip = to;
+    }
     if (!ended) go(K(ip), n < MAXI, ndone); /* (stopped by an instruction that is not ours: straight to the interpreter) */
     if (dump) fprintf(stderr, "jit: block at %llx, %d instructions\n", (unsigned long long)tb->rip, n), ir_dump(F);
     opt_run(F);
@@ -528,9 +610,8 @@ static Tb *find(Cpu *c, uint64_t rip, uint64_t pa, const uint8_t *page)
     *tb = (Tb){.rip = rip, .pa = pa, .user = c->user, .next = hash[h]};
     hash[h] = tb;
     G g;
-    const uint8_t *p = page + (rip & 0xfff);
-    for (uint64_t ip = rip; tb->n < MAXI && decode(p, page + PAGE, ip, &g); p += g.next - ip, ip = g.next)
-        if (tb->n++, ends(&g)) break;
+    for (uint64_t ip = rip; tb->n < MAXI && at(page, rip, ip, &g);)
+        if (tb->n++, !(ip = onward(&g, rip))) break;
     if (!tb->n) tb->n = 1, tb->interp = true, st.never++;
     uint64_t pg = (uint64_t)(page - ram) >> 12;
     if ((page_kills[pg] >= kills && page_when[pg] == (uint8_t)(st.ran >> 22)) || st.made >= limit) tb->interp = true; /* (code and data in one page) */
