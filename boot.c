@@ -68,28 +68,60 @@ static void sdt(uint8_t *t, const char *sig, uint8_t rev, uint32_t len)
     put32(t + 32, 1);
     t[9] = sum(t, len);
 }
-/* The tables a kernel finds its processors and interrupt controllers in. Returns the root pointer's address. */
+/* The tables a kernel finds the machine in. Both machines have a MADT (processors and interrupt controllers) and an MCFG
+   (where PCI configuration space is). The desk machine's say what that machine's firmware says, as far as pc.c has the
+   device behind it: a FADT (ACPI's registers and timer, how to restart) whose DSDT holds one thing, the value that
+   turns the machine off; and the HPET's table. Returns the root pointer's address. */
+static void gas(uint8_t *g, uint8_t space, uint8_t bits, uint8_t access, uint64_t addr) /* a register's place as ACPI writes it: 0 memory, 1 I/O port */
+{
+    g[0] = space, g[1] = bits, g[3] = access, put64(g + 4, addr);
+}
 static uint64_t acpi(void)
 {
-    uint64_t base = alloc(PAGE);
-    uint8_t *p = gpa(base, PAGE), *rsdp = p, *xsdt = p + 64, *madt = p + 128, *e = madt + 44; /* 255 processors still fit the page */
-    put32(madt + 36, (uint32_t)LAPIC_BASE);
-    put32(madt + 40, 1); /* there is a pair of 8259s too */
+    uint64_t base = alloc(PAGE), list[8];
+    uint8_t *p = gpa(base, PAGE), *rsdp = p, *xsdt = p + 64, *t = p + 192, *e; /* 255 processors still fit the page */
+    int n = 0;
+#define DONE(sig, rev, len) (sdt(t, sig, rev, (uint32_t)(len)), list[n++] = base + (uint64_t)(t - p), t += UP((uint64_t)(len), 16))
+    if (opts.desk) {
+        uint8_t *dsdt = t;
+        memcpy(dsdt + 36, "\x08_S5_\x12\x07\x04\x0a\x05\x00\x00\x00", 13); /* Name (_S5_, Package {5, 0, 0, 0}): "off" is 5 in the control register */
+        sdt(dsdt, "DSDT", 2, 36 + 13), t += 64;
+        put32(t + 40, (uint32_t)(base + (uint64_t)(dsdt - p))), put64(t + 140, base + (uint64_t)(dsdt - p));
+        t[45] = 1;                         /* a desktop */
+        put16(t + 46, 9);                  /* ACPI's interrupt */
+        put32(t + 48, 0xb2), t[52] = 0xa0, t[53] = 0xa1; /* the port that asks firmware for ACPI mode, and what to write to have it on and off */
+        put32(t + 56, 0x800), put32(t + 64, 0x804), put32(t + 76, 0x808), put32(t + 80, 0x820); /* events, control, the timer, general events */
+        t[88] = 4, t[89] = 2, t[91] = 4, t[92] = 8; /* ... and their lengths */
+        put16(t + 96, 0x65), put16(t + 98, 0x3e9);  /* no deeper idle states */
+        t[106] = 0x0d, t[108] = 0x32;      /* in the CMOS memory: the alarm's day, the century */
+        put32(t + 112, 0x3c5a5);           /* among others: a power button of the fixed kind, a 32-bit timer, a reset register */
+        gas(t + 116, 1, 8, 0, 0xb2), t[128] = 0xbe; /* to start again: that to that port */
+        t[131] = 5;
+        gas(t + 148, 1, 32, 2, 0x800), gas(t + 172, 1, 16, 2, 0x804), gas(t + 208, 1, 32, 3, 0x808), gas(t + 220, 1, 64, 1, 0x820);
+        DONE("FACP", 6, 276);
+        put32(t + 36, 0x10228201); /* what the HPET's first register says too: AMD's, three comparators, 32 bits */
+        gas(t + 40, 0, 64, 0, HPET_BASE);
+        put16(t + 53, 0x37ee);
+        DONE("HPET", 1, 56);
+    }
+    put32(t + 36, (uint32_t)LAPIC_BASE);
+    put32(t + 40, 1); /* there is a pair of 8259s too */
+    e = t + 44;
     for (int i = 0; i < opts.ncpu; i++, e += 8) /* a processor: its number, its APIC id, enabled */
-        e[0] = 0, e[1] = 8, e[2] = (uint8_t)i, e[3] = (uint8_t)i, put32(e + 4, 1);
-    e[0] = 1, e[1] = 12, e[2] = 0, put32(e + 4, (uint32_t)IOAPIC_BASE), put32(e + 8, 0); /* the I/O APIC, interrupts 0 to 23 */
-    e += 12;
+        e[0] = 0, e[1] = 8, e[2] = (uint8_t)i, e[3] = (uint8_t)apic_id_of(i), put32(e + 4, 1);
+    for (int i = 0; i < (opts.desk ? 2 : 1); i++, e += 12) /* an I/O APIC: its id, where it is, its first interrupt's number */
+        e[0] = 1, e[1] = 12, e[2] = (uint8_t)(opts.desk ? 32 + i : 0), put32(e + 4, (uint32_t)IOAPIC_BASE + 0x1000 * (uint32_t)i), put32(e + 8, 24 * (uint32_t)i);
     e[0] = 2, e[1] = 10, e[2] = 0, e[3] = 0, put32(e + 4, 2), put16(e + 8, 0); /* the timer's interrupt 0 is on input 2 */
     e += 10;
-    e[0] = 4, e[1] = 6, e[2] = 0xff, put16(e + 3, 0), e[5] = 1; /* NMI on every processor's LINT1 */
+    if (opts.desk) e[0] = 2, e[1] = 10, e[2] = 0, e[3] = 9, put32(e + 4, 9), put16(e + 8, 0xf), e += 10; /* ACPI's: held low while it asks */
+    e[0] = 4, e[1] = 6, e[2] = 0xff, put16(e + 3, opts.desk ? 5 : 0), e[5] = 1; /* NMI on every processor's LINT1 */
     e += 6;
-    sdt(madt, "APIC", 3, (uint32_t)(e - madt));
-    uint8_t *mcfg = p + UP((uint64_t)(e - p), 16); /* where PCI configuration space is: segment 0, bus 0 */
-    put64(mcfg + 44, ECAM_BASE);
-    sdt(mcfg, "MCFG", 1, 44 + 16);
-    put64(xsdt + 36, base + (uint64_t)(madt - p));
-    put64(xsdt + 44, base + (uint64_t)(mcfg - p));
-    sdt(xsdt, "XSDT", 1, 36 + 16);
+    DONE("APIC", opts.desk ? 6 : 3, e - t);
+    put64(t + 44, ECAM_BASE), t[55] = (uint8_t)(pci_buses - 1); /* where PCI configuration space is: segment 0, and its last bus */
+    DONE("MCFG", 1, 44 + 16);
+#undef DONE
+    for (int i = 0; i < n; i++) put64(xsdt + 36 + 8 * i, list[i]);
+    sdt(xsdt, "XSDT", 1, 36 + 8 * (uint32_t)n);
     memcpy(rsdp, "RSD PTR ", 8);
     memcpy(rsdp + 9, "MICROS", 6);
     rsdp[15] = 2;
@@ -138,6 +170,10 @@ Entry boot_micros(bool gbpages)
                      .kernel_size = ksize, .cmdline = cmd_pa};
     strcpy(gpa(cmd_pa, strlen(opts.cmdline) + 1), opts.cmdline);
     bi->rsdp = acpi();
+    if (opts.desk) {
+        uint64_t pa = alloc(PAGE);
+        bi->smbios = desk_smbios(gpa(pa, PAGE), pa);
+    }
     if (initrd_size) {
         bi->initrd = alloc(initrd_size), bi->initrd_size = initrd_size;
         memcpy(gpa(bi->initrd, initrd_size), initrd, initrd_size);

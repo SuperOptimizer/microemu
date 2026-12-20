@@ -608,7 +608,7 @@ static void cpuid(Cpu *c, uint32_t leaf, uint32_t sub, uint32_t r[4])
     case 0: r[0] = 0x15, memcpy(&r[1], "micr", 4), memcpy(&r[3], "oemu", 4), memcpy(&r[2], " cpu", 4); break;
     case 1:
         r[0] = 0x663;
-        r[1] = (uint32_t)c->id << 24 | (uint32_t)MIN(opts.ncpu, 255) << 16 | 8 << 8;
+        r[1] = c->apic.id << 24 | (uint32_t)MIN(opts.ncpu, 255) << 16 | 8 << 8;
         /* SSE3, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, x2APIC, MOVBE, POPCNT, TSC deadline, XSAVE, AVX, F16C, RDRAND; a guest */
         r[2] = 1 << 0 | 1 << 9 | 1 << 12 | 1 << 13 | 1 << 19 | 1 << 20 | 1 << 21 | 1 << 22 | 1 << 23 | 1 << 24 | 1 << 26 | (uint32_t)(c->cr4 >> 18 & 1) << 27 |
                1 << 28 | 1 << 29 | 1 << 30 | 1u << 31;
@@ -623,7 +623,7 @@ static void cpuid(Cpu *c, uint32_t leaf, uint32_t sub, uint32_t r[4])
         r[3] = 1 << 4;           /* fast short rep movs */
         break;
     case 0xb:
-        r[3] = (uint32_t)c->id;
+        r[3] = c->apic.id;
         if (sub == 0) r[1] = 1, r[2] = 0x100;
         if (sub == 1) r[0] = shift, r[1] = (uint32_t)opts.ncpu, r[2] = 0x201;
         if (sub > 1) r[2] = sub;
@@ -642,13 +642,15 @@ static void cpuid(Cpu *c, uint32_t leaf, uint32_t sub, uint32_t r[4])
     case 0x80000007: r[3] = 1 << 8; break; /* the counter never changes its rate */
     case 0x80000008: r[0] = 48 << 8 | 40; break;
     }
+    if (opts.desk) desk_cpuid(c->apic.id, leaf, sub, r); /* the same processor under a real one's name, and without what that one lacks */
 }
 static uint64_t msr_rd(Cpu *c, uint32_t i)
 {
     switch (i) {
     case 0x10: return clock_now(c);
     case 0x1b: return c->apic_base;
-    case 0x3a: case 0x8b: case 0xfe: case 0x2ff: return 0;
+    case 0x3a: case 0x3b: case 0x8b: case 0xfe: case 0x17a: case 0x17b: case 0x2ff: case 0x400 ... 0x417: return 0;
+    case 0x179: return 6; /* six banks of machine-check registers, which never have anything to say */
     case 0x277: return c->pat;
     case 0x6e0: return c->apic.tsc_deadline;
     case 0xc0000080: return c->efer;
@@ -668,7 +670,8 @@ static void msr_wr(Cpu *c, uint32_t i, uint64_t v)
 {
     bool canon = (uint64_t)((int64_t)v >> 47) + 1 <= 1;
     switch (i) {
-    case 0x10: case 0x8b: case 0x79: return; /* one clock for every processor: the counter is not ours to set */
+    case 0x10: case 0x3b: case 0x8b: case 0x79: return; /* one clock for every processor: the counter is not ours to set */
+    case 0x17a: case 0x17b: case 0x400 ... 0x417: return;
     case 0x1b: c->apic_base = (c->apic_base & ~0xc00ull) | (v & 0xc00); return; /* on, and x2APIC: it does not move */
     case 0x277: c->pat = v; return;
     case 0x6e0: apic_tsc_deadline(c, v); return;
@@ -1489,7 +1492,7 @@ void cpu_reset(Cpu *c)
     c->rflags = 2, c->rip = 0xfff0, c->cr0 = 0x60000010, c->mode = 16, c->xcr0 = 1, c->pat = 0x0007040600070406;
     c->seg[CS] = (Seg){.sel = 0xf000, .base = 0xffff0000, .limit = 0xffff};
     c->apic_base = LAPIC_BASE | 1 << 11 | (id ? 0 : 1 << 8);
-    c->apic.id = (uint32_t)id, c->apic.svr = 0xff;
+    c->apic.id = apic_id_of(id), c->apic.svr = 0xff;
     for (unsigned i = 0; i < countof(c->apic.lvt); i++) c->apic.lvt[i] = 1 << 16;
     fp_reset(c);
 }

@@ -2,12 +2,16 @@
    kernel in it directly, by micros' boot protocol, with no firmware. The processors are Linux's KVM (kvm.c) where
    there is /dev/kvm, and our own interpreter (cpu.c, vec.c, apic.c) where there is none or -emulate asks for it.
 
-   usage: microemu [-m SIZE] [-smp N] [-initrd FILE] [-append "WORDS"] [-disk FILE] [-timeout SECONDS]
-                   [-emulate] [-jit] [-warp] [-count] KERNEL
+   usage: microemu [-machine pc|desk] [-m SIZE] [-smp N] [-initrd FILE] [-append "WORDS"] [-disk FILE]... [-timeout SECONDS]
+                   [-button SECONDS] [-emulate] [-jit] [-warp] [-count] KERNEL
+   -machine desk: not the small PC but a machine in the shape of a real one, the desk workstation (desk.c, pc.c); its
+   processors are always ours. -disk may be given up to four times (three on the desk machine). -button: the power
+   button is pressed after that many seconds of the guest's time (the desk machine has one).
    -jit: the interpreter with the translator in front of it (jit.c; the processors are then ours, as with -emulate).
    -warp: the interpreter does not wait out the guest's idle time, and its random numbers are a fixed sequence: a run
    repeats exactly. -count: how many instructions it ran, and how fast.
-   The exit status is the guest's own (micros leaves through port 0xf4), 124 after a timeout, 125 if the guest dies. */
+   The exit status is the guest's own (micros leaves the small PC through port 0xf4; a guest that turns the desk
+   machine off leaves with 0, one that restarts it with 122), 124 after a timeout, 125 if the guest dies. */
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -72,6 +76,7 @@ void irq_line(int irq, bool level)
     else
         kvm_line(irq, level);
 }
+uint64_t time_now(void) { return emu_now(); } /* (only the desk machine's devices ask, and its processors are the interpreter) */
 
 static uint64_t size_arg(const char *s)
 {
@@ -115,16 +120,24 @@ int main(int argc, char **argv)
             opts.initrd = v;
         else if (!strcmp(a, "-append"))
             opts.cmdline = v;
-        else if (!strcmp(a, "-disk"))
-            opts.disk = v;
-        else if (!strcmp(a, "-timeout"))
+        else if (!strcmp(a, "-disk")) {
+            if (opts.ndisk == (int)countof(opts.disk)) die("at most %d disks", (int)countof(opts.disk));
+            opts.disk[opts.ndisk++] = v;
+        } else if (!strcmp(a, "-timeout"))
             opts.timeout = atoi(v);
+        else if (!strcmp(a, "-button"))
+            opts.button = atoi(v);
+        else if (!strcmp(a, "-machine")) {
+            if (strcmp(v, "pc") && strcmp(v, "desk")) die("the machines are pc and desk, not %s", v);
+            opts.desk = !strcmp(v, "desk");
+        }
         else
             die("unknown option %s", a);
         i++;
     }
     if (!opts.kernel)
-        die("usage: microemu [-m SIZE] [-smp N] [-initrd FILE] [-append \"WORDS\"] [-disk FILE] [-timeout SECONDS] [-emulate] [-jit] [-warp] [-count] KERNEL");
+        die("usage: microemu [-machine pc|desk] [-m SIZE] [-smp N] [-initrd FILE] [-append \"WORDS\"] [-disk FILE]... [-timeout SECONDS] "
+            "[-button SECONDS] [-emulate] [-jit] [-warp] [-count] KERNEL");
     if (opts.ncpu < 1 || opts.ncpu > MAX_CPUS) die("1 to %d processors", MAX_CPUS);
     opts.mem = UP(opts.mem, 2 * MiB);
     if (opts.mem < 64 * MiB) die("at least 64M of memory");
@@ -136,10 +149,15 @@ int main(int argc, char **argv)
         signal(SIGALRM, on_alarm);
         alarm((unsigned)opts.timeout);
     }
-    pci_add(0x1b36, 0x0008, 0x060000, 0, 0, nullptr, nullptr); /* the host bridge, 00:00.0 */
-    if (opts.disk) nvme_init(opts.disk);
+    if (opts.desk)
+        desk_init();
+    else {
+        pci_add(-1, 0x1b36, 0x0008, 0x060000, 0, 0, nullptr, nullptr); /* the host bridge, 00:00.0 */
+        for (int i = 0; i < opts.ndisk; i++) nvme_add(-1, 0x1b36, 0x0010, "microemu NVMe", opts.disk[i]);
+    }
+    pci_ready();
     uart_init();
-    if (opts.jit) opts.emulate = true;
+    if (opts.jit || opts.desk) opts.emulate = true; /* (the desk machine's processor, interrupt controllers and clock are not KVM's to be) */
     if (!opts.emulate && access("/dev/kvm", R_OK | W_OK)) {
         fprintf(stderr, "microemu: no /dev/kvm here: the processors are our interpreter\n");
         opts.emulate = true;

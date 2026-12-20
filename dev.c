@@ -1,6 +1,7 @@
 /* The machine's devices, by where the guest's processor reaches them: I/O ports here (a 16550 serial port, which is the
-   console, and the port a guest leaves through), memory in pci.c. The interrupt controllers are KVM's. Everything else
-   reads as all ones and ignores writes, the way an empty bus does. */
+   console, and the port a guest leaves the small PC through), the desk machine's further ones in pc.c, memory in pci.c.
+   The interrupt controllers are KVM's or apic.c's. Everything else reads as all ones and ignores writes, the way an
+   empty bus does. */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,7 +116,8 @@ void io_port(uint16_t port, bool out, int size, void *data)
     if (out) memcpy(&v, data, (size_t)size);
     if (port >= COM1 && port < COM1 + 8)
         v = uart(port - COM1, out, v);
-    else if (port == EXIT_PORT && out)
+    else if (pc_port(port, out, size, &v)) {
+    } else if (port == EXIT_PORT && out && !opts.desk) /* (a real machine has nothing there) */
         guest_exit((int)(v & 0xff));
     else
         v = ~0u;
@@ -123,5 +125,5 @@ void io_port(uint16_t port, bool out, int size, void *data)
 }
 void io_mmio(uint64_t addr, bool write, int size, void *data)
 {
-    if (!pci_mmio(addr, write, size, data) && !write) memset(data, 0xff, (size_t)size);
+    if (!pci_mmio(addr, write, size, data) && !pc_mmio(addr, write, size, data) && !write) memset(data, 0xff, (size_t)size);
 }

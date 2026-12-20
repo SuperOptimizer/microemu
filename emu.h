@@ -20,9 +20,10 @@
 /* main.c: the command line, and the guest's memory */
 typedef struct {
     uint64_t mem; /* bytes */
-    int ncpu, timeout;
+    int ncpu, timeout, ndisk, button; /* button: the power button is pressed after that many seconds of the guest's time; 0: never */
     bool emulate, warp, count, jit; /* the processors are our interpreter; its clock skips the time nothing runs; it says how much it ran; the translator is in front of it */
-    const char *kernel, *initrd, *cmdline, *disk;
+    bool desk;                      /* the machine is the desk workstation's (desk.c), not the small PC */
+    const char *kernel, *initrd, *cmdline, *disk[4];
 } Opts;
 extern Opts opts;
 [[noreturn, gnu::format(printf, 1, 2)]] void die(const char *fmt, ...);
@@ -38,8 +39,9 @@ void *gpa(uint64_t pa, uint64_t len); /* guest physical memory as ours, or null 
 /* boot.c: a micros kernel in guest memory, ready to enter */
 #define LAPIC_BASE  0xfee00000ull
 #define IOAPIC_BASE 0xfec00000ull
-#define ECAM_BASE   0xe0000000ull /* PCI configuration space, bus 0: 1 MiB */
-#define MMIO_BASE   0xe1000000ull /* the devices' own registers, from here up */
+#define HPET_BASE   0xfed00000ull
+#define ECAM_BASE   0xe0000000ull /* PCI configuration space: 1 MiB a bus, up to 256 of them */
+#define MMIO_BASE   0xf0000000ull /* the devices' own registers, from here up */
 typedef struct {
     uint64_t rip, rdi, cr3;
 } Entry;
@@ -53,20 +55,38 @@ void uart_init(void);    /* standard input becomes the serial port's */
 void term_restore(void); /* the terminal as it was found; exit() does this itself */
 [[noreturn]] void guest_exit(int code); /* output flushed, and out */
 
-/* pci.c: a PCI Express bus of single-function devices, each with one 64-bit memory BAR and MSI-X */
+/* pci.c: PCI Express buses. A function has at most one memory BAR, 64-bit, and MSI-X; a bridge leads to more buses. */
 typedef struct PciFn PciFn;
 typedef void (*PciMmio)(void *dev, uint64_t off, bool write, int size, void *data); /* an access to the device's registers */
-PciFn *pci_add(uint16_t vendor, uint16_t device, uint32_t class_code /* class, subclass, interface */, uint64_t reg_size, int nvec,
-               PciMmio mmio, void *dev); /* reg_size 0: no registers and no interrupts (nvec vectors otherwise) */
+#define BDF(bus, dev, fn) ((bus) << 8 | (dev) << 3 | (fn))
+extern int pci_buses; /* how many configuration space covers: 1 until a bridge is added, then all 256 */
+PciFn *pci_add(int bdf /* -1: the next free place on bus 0 */, uint16_t vendor, uint16_t device, uint32_t class_code /* class, subclass, interface */,
+               uint64_t reg_size, int nvec, PciMmio mmio, void *dev); /* reg_size 0: no registers and no interrupts (nvec vectors otherwise) */
+void pci_bridge(int bdf, uint16_t vendor, uint16_t device, int secondary, int subordinate); /* to the buses secondary .. subordinate */
+void pci_ready(void);                   /* all are added: addresses for their registers, windows for the bridges, as firmware leaves them */
 void pci_msix(PciFn *f, int vec);       /* the device interrupts */
 bool pci_mmio(uint64_t addr, bool write, int size, void *data); /* false: not the bus's or any device's */
 
 /* nvme.c */
-void nvme_init(const char *path); /* an NVMe controller whose one namespace is that file */
+void nvme_add(int bdf, uint16_t vendor, uint16_t device, const char *model, const char *path); /* an NVMe controller whose one namespace is that file */
+
+/* pc.c: what a PC has besides, and a kernel written for real machines looks for: the HPET, ACPI's timer, registers and
+   power button, the 8254, the clock with a battery. Only the desk machine has them. */
+bool pc_port(uint16_t port, bool out, int size, uint32_t *v);  /* false: none of these */
+bool pc_mmio(uint64_t addr, bool write, int size, void *data);
+uint64_t pc_due(uint64_t now); /* does what was to happen by now, on the guest's clock; when the next thing is, or UINT64_MAX */
+uint64_t time_now(void);       /* the guest's clock, in nanoseconds since it started, as a device sees it */
+
+/* desk.c: the desk workstation, a machine in the shape of a real one */
+uint32_t apic_id_of(int cpu);  /* processor number cpu's APIC id */
+int cpu_of_apic(uint32_t id);  /* the processor with that id, or -1 */
+void desk_init(void);          /* its PCI buses and what is on them; the files of -disk are its NVMe disks, in the order of its slots */
+void desk_cpuid(uint32_t apic_id, uint32_t leaf, uint32_t sub, uint32_t r[4]); /* what its processor says of itself, over what ours said */
+uint64_t desk_smbios(uint8_t *page, uint64_t pa); /* SMBIOS tables into that page of guest memory, which is at pa: the entry point's address */
 
 /* Interrupts from the devices, to whichever kind of processors the machine has (main.c hands them on). */
 void irq_msi(uint64_t addr, uint32_t data); /* a message-signalled interrupt: the write a device would do to an APIC */
-void irq_line(int irq, bool level);         /* one of the PC's sixteen interrupt lines, as its I/O APIC sees it */
+void irq_line(int irq, bool level);         /* one of the PC's interrupt lines, by the number ACPI gives it (its GSI) */
 
 /* kvm.c: processors by Linux's KVM */
 void kvm_run(void); /* builds the machine, boots it and runs until the guest leaves */
@@ -187,6 +207,7 @@ int apic_ack(Cpu *c);         /* the interrupt it takes now: the vector */
 void emu_run(void);
 void emu_msi(uint64_t addr, uint32_t data);
 void emu_line(int irq, bool level);
+uint64_t emu_now(void); /* the clock, from a device the running processor has reached */
 
 /* jit.c: a translator in front of the interpreter, with microc as its code generator (built in when make finds microc) */
 extern uint8_t *jit_code; /* by page of the guest's memory: translated code was made from it. Null: no translator */

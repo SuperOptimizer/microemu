@@ -46,7 +46,9 @@ typedef struct {
 } Cq;
 typedef struct {
     PciFn *pci;
-    int fd;
+    int fd, number;
+    uint16_t vendor;
+    const char *model;
     uint64_t nblocks;
     uint32_t cc, csts, aqa;
     uint64_t asq, acq;
@@ -120,8 +122,8 @@ static uint16_t identify(Nvme *n, const Cmd *c)
         d[128 + 2] = LBA_SHIFT; /* its one format */
         break;
     case 1: /* the controller */
-        put(d, 0x1b36, 2), put(d + 2, 0x1b36, 2);
-        text(d + 4, "microemu0", 20), text(d + 24, "microemu NVMe", 40), text(d + 64, "1", 8);
+        put(d, n->vendor, 2), put(d + 2, n->vendor, 2);
+        text(d + 4, "microemu0", 20), d[4 + 8] = (uint8_t)('0' + n->number), text(d + 24, n->model, 40), text(d + 64, "1", 8);
         d[77] = MDTS;
         put(d + 80, 0x10200, 4);
         d[512] = 0x66, d[513] = 0x44; /* commands of 64 bytes, completions of 16 */
@@ -294,12 +296,14 @@ static void nvme_mmio(void *dev, uint64_t off, bool write, int size, void *data)
     }
 }
 
-void nvme_init(const char *path)
+void nvme_add(int bdf, uint16_t vendor, uint16_t device, const char *model, const char *path)
 {
+    static int number;
     Nvme *n = calloc(1, sizeof *n);
     struct stat st;
     if (!n || (n->fd = open(path, O_RDWR | O_CLOEXEC)) < 0 || fstat(n->fd, &st)) die("%s: %s", path, strerror(errno));
     n->nblocks = (uint64_t)st.st_size >> LBA_SHIFT;
     if (!n->nblocks) die("%s: not a block of disk", path);
-    n->pci = pci_add(0x1b36, 0x0010, 0x010802, BELLS + NQ * 8, NQ, nvme_mmio, n);
+    n->vendor = vendor, n->model = model, n->number = number++;
+    n->pci = pci_add(bdf, vendor, device, 0x010802, BELLS + NQ * 8, NQ, nvme_mmio, n);
 }

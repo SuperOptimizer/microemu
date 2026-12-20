@@ -45,6 +45,8 @@ void apic_tsc_deadline(Cpu *, uint64_t) {}
 void apic_eval(Cpu *) {}
 int apic_ack(Cpu *) { return 0; }
 uint64_t clock_now(Cpu *) { return 0; }
+uint32_t apic_id_of(int cpu) { return (uint32_t)cpu; }
+void desk_cpuid(uint32_t, uint32_t, uint32_t, uint32_t *) {}
 void clock_cut(Cpu *, uint64_t) {}
 
 typedef struct {

@@ -11,16 +11,21 @@ generator is [microc](https://github.com/SuperOptimizer/microc).
     make test MICROS=../micros  # micros's self tests, a deliberate fault and a program, in it: PASS or FAIL
     make insn                   # the interpreter against this machine's processor, instruction by instruction
     make same MICROS=../micros  # the translator against the interpreter: one run of micros, the same both ways
+    make desk MICROS=../micros  # micros on the desk machine: a machine in the shape of a real one (JIT=1: translated)
+    build/microemu -machine desk -jit -smp 32 -m 4G -disk a.img -disk b.img -disk c.img -append "test poweroff" kernel.elf
     make nested MICROS=../micros  # make test's KVM half on a machine without /dev/kvm (tests/nested.sh says what it wants)
 
-`-m` memory (default 1G), `-smp` processors (1), `-initrd` the tar archive micros loads programs from, `-disk` a file
-that becomes an NVMe disk, `-append` the kernel's command line, `-timeout` seconds before giving up. `-emulate` runs the
+`-machine` which machine: `pc`, the small one (the default), or `desk` (below). `-m` memory (default 1G), `-smp`
+processors (1), `-initrd` the tar archive micros loads programs from, `-disk` a file that becomes an NVMe disk (up to
+four times; three on the desk machine), `-append` the kernel's command line, `-timeout` seconds before giving up,
+`-button` the seconds of the guest's time after which the desk machine's power button is pressed. `-emulate` runs the
 processors on the interpreter although there is KVM; `-jit` on the interpreter with the translator; `-warp`
 (interpreter) does not wait out the guest's idle time and makes its random numbers a fixed sequence, so a run repeats
 exactly; `-count` says how many instructions were run and how fast, and what the translator did. The guest's serial
 port is standard output and standard input; at a terminal every key goes to the guest, ^C too, and ^A x ends the
-emulator. microemu's exit status is the guest's own (what it wrote to port 0xf4); 124 after a timeout, 125 if the guest
-died, with its registers printed, 130 after ^A x.
+emulator. microemu's exit status is the guest's own (what it wrote to port 0xf4; on the desk machine, which has no
+such port, 0 when the guest turned the machine off and 122 when it restarted it); 124 after a timeout, 125 if the
+guest died, with its registers printed, 130 after ^A x.
 
 Needs clang and Linux. With `/dev/kvm` the processors are KVM's; without it microemu says so and interprets them.
 The translator is built in if make finds microc's sources (`MICROC`, by default a checkout next to this one); without
@@ -63,10 +68,36 @@ them everything else is built all the same and `-jit` says what is missing.
   the command line, the initrd, and the ACPI tables a kernel finds the machine by (MADT: processors and interrupt
   controllers; MCFG: PCI). The contract is micros's `bootinfo.h`, copied here.
 - **Serial port:** a 16550 at 0x3f8; what it receives raises interrupt line 4.
-- **PCI Express:** one bus, configuration space in memory, 64-bit BARs, MSI-X (`pci.c`).
-- **NVMe:** a controller with one namespace, a file; queues created and deleted, reads and writes of any length the
-  standard's PRP lists can describe, straight between the file and the guest's pages (`nvme.c`).
+- **PCI Express:** configuration space in memory, 64-bit BARs, MSI-X; one bus on the small PC, and on the desk
+  machine bridges to more, with devices of several functions, numbered and given addresses as firmware would (`pci.c`).
+- **NVMe:** a controller for each `-disk`, with one namespace, a file; queues created and deleted, reads and writes
+  of any length the standard's PRP lists can describe, straight between the file and the guest's pages (`nvme.c`).
 - **Leaving:** a write to port 0xf4 ends the emulator with that status.
+
+### The desk machine
+`-machine desk` is not a small PC made for an emulator but a machine in the shape of a real one: the workstation
+micros is to run on first, an AMD Zen 5 desktop (a Ryzen 9 9950X on an X870E board, three NVMe disks, a Realtek
+RTL8126 network card, two NVIDIA graphics cards), described from that machine's own tables and device lists. A kernel
+started on it takes the ways through its start-up that it will take on the hardware, and gets no help from being a
+guest. Its processors are always the interpreter's (or `-jit`).
+- **The processor** (`desk.c`) calls itself what the real one does (family 26, model 68) and, like it, has no x2APIC,
+  no TSC-deadline timer, no leaf that tells the counter's rate and nobody underneath to ask: the kernel has to stay
+  in xAPIC mode, measure the counter against a device and time its APIC's timer. Up to 32 of them, two threads a
+  core, with the APIC ids firmware gives them there (0, 2 .. 30, then 1, 3 .. 31), which are not their numbers.
+  What the interpreter cannot run is not claimed: no AVX-512, no SVM. The counter still runs at 1 GHz, not 4.3.
+- **Interrupt controllers:** two I/O APICs, with ids 32 and 33, the second's lines numbered from 24; local APICs that
+  report AMD's version.
+- **ACPI** (`boot.c`, `pc.c`): the real machine's FADT as far as there is a device behind it: the event and control
+  registers at 0x800 and 0x804, the 32-bit power-management timer at 0x808, ACPI mode off at hand-over so that the
+  kernel has to ask for it through port 0xb2, a power button of the fixed kind (`-button`), "off" as the value 5
+  under the name `_S5_` in a DSDT that holds nothing else, the reset register; and the HPET's table.
+- **Clocks** (`pc.c`): an HPET with a 32-bit counter, already running; the power-management timer; an 8254; the clock
+  with a battery in CMOS memory. All tell the guest's own time. None of them interrupts yet.
+- **Buses** (`desk.c`): the real machine's PCI tree, all 69 functions on buses up to 7c: root ports, the chipset's switch
+  and a second switch behind it, with the three disks at 02:00.0, 0d:00.0 and 12:00.0 under their real vendors' ids
+  and names. Everything else (graphics, the network card, Wi-Fi, USB, SATA) is there to be found and says what it
+  is, but has no registers: a model each is the next work.
+- **Firmware's name for it:** SMBIOS tables with the board and firmware version.
 
 ## Tested
 **The interpreter.** `make insn`: 859 kinds of instruction (the integer ones in every operand size and addressing form,
@@ -102,10 +133,29 @@ Writing it found two things in micros that QEMU's emulated processor had hidden:
 before switching the APIC on, which real processors and KVM do not allow, and a test that depended on what had been
 allocated before it.
 
+**The desk machine.** `make desk`: micros with 32 processors, 2 GiB and three disks, two of them filled with random
+bytes. It stays in xAPIC mode, measures the counter against the HPET (999.999 MHz of the clock's 1000), starts all
+32 processors by their APIC ids, turns ACPI mode on, finds the three disks behind the bridges, passes all its self
+tests, leaves the two disks that are not its test disk exactly as they were, and turns the machine off itself
+(status 0). Then the power button five seconds into a run, which the kernel notices and obeys, and a restart (status
+122). By the interpreter and with the translator; `make same MACHINE=desk`: the same 1,323,874,381 instructions and
+the same log both ways. The kernel's other ways to measure the counter, asked for by name, agree: 999.992 MHz by the
+power-management timer, 1000.000 by the 8254.
+It found one thing in micros, which looked for `_S5_` only where sixteen more bytes followed it and so missed it in a
+table that ends there; and one here: the loop that gives the processors their turns looked at every processor's timer
+before every turn, and a processor that waits for another with `pause` gives its turn up at once, so 32 processors
+ran fifteen times slower than 4. It now looks only when a timer is due or was set: micros's tests on 32 processors
+take 7 s with the translator where they took 38.
+
 ## Not yet verified
 - The interpreter's x87, its control transfers and its privileged instructions against a real processor: `make insn`
   runs one unprivileged instruction at a time against the processor, so those are tested only by micros and its
-  programs running right. Guests other than micros. More than 4 processors.
+  programs running right. Guests other than micros. More than 32 processors.
+- The desk machine against the machine it is modelled on. Its tables, ids and bus numbers were taken from that
+  machine's; nothing has yet been run on both and compared. What micros does not use is untested or absent: the
+  HPET's comparators and the 8254 do not interrupt, the CMOS clock is read by nobody yet, the bridges' windows are
+  written but nothing is routed by them, and another kernel (Linux) has not been started on it. The real machine's
+  firmware may hand over with ACPI mode already on; here it is always off.
 - The translator with any microc but the revision it was written against (fa1afa0): it uses microc's internals
   (`ir.h`), which microc does not promise to keep. Its speed has only been measured on micros's self tests.
 - Anything on a real machine's KVM, Intel's or AMD's. The only KVM it has met is the one above.
@@ -117,7 +167,8 @@ allocated before it.
 - Speed. A command to the disk runs on the processor thread that rang the doorbell, under the one device lock.
 
 ## Next
-A network card and a second kind of disk; disk commands off the processor threads; the translator's blocks joined to
+A model of the desk machine's network card (RTL8126), then of its USB controllers; a second kind of disk; timers that
+interrupt; disk commands off the processor threads; the translator's blocks joined to
 each other (each still returns to a lookup before the next: joining them wants a jump between functions, which
 microc's IR does not have), loops of more than one block, and vector moves translated; and micros's own hypervisor
 under the same machine model, so this runs on micros and not only on Linux.
@@ -132,7 +183,9 @@ under the same machine model, so this runs on micros and not only on Linux.
     apic.c       ... its interrupt controllers, clock and the loop that runs the processors
     jit.c        ... the translator in front of it: guest code into microc's IR, and microc's code run
     dev.c        I/O ports: the serial port and its input, the way out
-    pci.c        the PCI bus; nvme.c: the disk on it
+    pci.c        the PCI buses; nvme.c: the disks on them
+    desk.c       the desk machine: its processor's name for itself, its APIC ids, its PCI tree, its SMBIOS
+    pc.c         ... its HPET, ACPI registers and power button, 8254 and CMOS clock
     tests/       run.sh: the tests; insn.c: the interpreter and the translator against the host's processor;
-                 same.sh: the translator against the interpreter on a run of micros; nested.sh: run.sh on KVM where
-                 there is none, in a Linux guest
+                 same.sh: the translator against the interpreter on a run of micros; desk.sh: micros on the desk
+                 machine; nested.sh: run.sh on KVM where there is none, in a Linux guest

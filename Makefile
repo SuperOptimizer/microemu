@@ -5,7 +5,9 @@
 #   make insn               the interpreter against this machine's processor, instruction by instruction, then the
 #                           same with the translator, then the translator against the interpreter on stretches of
 #                           several instructions (tests/insn.c; ROUNDS=N: of each kind)
-#   make same MICROS=DIR    the translator against the interpreter on a whole run of micros (tests/same.sh)
+#   make same MICROS=DIR    the translator against the interpreter on a whole run of micros (tests/same.sh;
+#                           MACHINE=desk: on the desk machine)
+#   make desk MICROS=DIR    micros on the desk machine, a machine in the shape of a real one (tests/desk.sh; JIT=1)
 #   make nested MICROS=DIR  the KVM half without /dev/kvm, in a Linux guest under QEMU (see tests/nested.sh)
 CC := clang
 B  := build
@@ -46,10 +48,12 @@ insn: $(B)/insn
 	$(B)/insn $(ROUNDS)
 	$(if $(MCC),$(B)/insn -jit $(ROUNDS))
 same: $(B)/microemu
-	sh tests/same.sh $(B)/microemu $(MICROS)
+	sh tests/same.sh $(B)/microemu $(MICROS) $(MACHINE)
+desk: $(B)/microemu
+	sh tests/desk.sh $(B)/microemu $(MICROS)
 nested: $(B)/microemu
 	sh tests/nested.sh $(B)/microemu $(MICROS)
 clean:
 	rm -rf $(B)
-.PHONY: all test insn same nested clean
+.PHONY: all test insn same desk nested clean
 -include $(OBJ:.o=.d)

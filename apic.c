@@ -1,5 +1,5 @@
 /* What stands around the interpreter's processors, and with KVM is the host kernel's to provide: each processor's local
-   APIC and its timer, the I/O APIC the PC's interrupt lines come in through, the clock, and the loop that gives every
+   APIC and its timer, the I/O APICs the PC's interrupt lines come in through, the clock, and the loop that gives every
    processor its turn.
 
    One host thread runs all the processors, a turn of a few thousand instructions each. Time is counted, not measured:
@@ -16,8 +16,11 @@
 
 #define QUANTUM 20000 /* instructions in a turn */
 static uint64_t vclock, ran_total; /* the clock at the start of the running turn; instructions run, for -count */
+static Cpu *running;               /* whose turn it is, or was last */
+static bool timers_moved = true;   /* a timer was set since timers() last looked at them all */
 
 uint64_t clock_now(Cpu *c) { return vclock + (uint64_t)(c->turn - c->left); }
+uint64_t emu_now(void) { return running ? clock_now(running) : vclock; }
 void clock_cut(Cpu *c, uint64_t until)
 {
     uint64_t now = clock_now(c);
@@ -77,7 +80,7 @@ static void ipi(Cpu *from, uint32_t lo, uint32_t dest)
         case 5: /* INIT: back to the beginning, and waiting to be told where to start; the old "de-assert" form means nothing */
             if (!(lo >> 14 & 1) && (lo >> 15 & 1)) break;
             cpu_reset(c);
-            c->wait_sipi = true;
+            c->wait_sipi = true, timers_moved = true;
             break;
         case 6:
             if (c->wait_sipi) cpu_start(c, vec);
@@ -92,7 +95,7 @@ uint64_t apic_read(Cpu *c, uint32_t reg)
     int isr;
     switch (reg) {
     case 0x20: return x2 ? a->id : a->id << 24;
-    case 0x30: return 0x50014; /* version 14h, six local vector entries */
+    case 0x30: return opts.desk ? 0x80050010 : 0x50014; /* version 14h, six local vector entries; or what AMD's says */
     case 0x80: return a->tpr;
     case 0xa0: return isr = top(a->isr), (uint64_t)MAX((int)(a->tpr & 0xf0), isr < 0 ? 0 : isr & 0xf0);
     case 0xd0: return x2 ? (a->id >> 4) << 16 | 1u << (a->id & 15) : 0;
@@ -135,13 +138,13 @@ void apic_write(Cpu *c, uint32_t reg, uint64_t v)
     case 0x310: a->icr_hi = (uint32_t)v; break;
     case 0x2f0: a->lvt[6] = (uint32_t)v; break;
     case 0x320 ... 0x370:
-        if (reg == 0x320 && ((a->lvt[0] ^ v) >> 17 & 3)) a->deadline = 0, a->tsc_deadline = 0; /* another kind of timer: the old one is off */
+        if (reg == 0x320 && ((a->lvt[0] ^ v) >> 17 & 3)) a->deadline = 0, a->tsc_deadline = 0, timers_moved = true; /* another kind of timer: the old one is off */
         a->lvt[(reg - 0x320) >> 4] = (uint32_t)v;
         break;
     case 0x380:
         a->ticr = (uint32_t)v, a->start = clock_now(c);
         if ((a->lvt[0] >> 17 & 3) == 2) break;
-        a->deadline = a->ticr ? a->start + a->ticr * divide(a) : 0;
+        a->deadline = a->ticr ? a->start + a->ticr * divide(a) : 0, timers_moved = true;
         if (a->deadline) clock_cut(c, a->deadline);
         break;
     case 0x3e0: a->tdcr = v & 0xb; break;
@@ -154,12 +157,23 @@ void apic_tsc_deadline(Cpu *c, uint64_t tsc)
 {
     Lapic *a = &c->apic;
     if ((a->lvt[0] >> 17 & 3) != 2) return;
-    a->tsc_deadline = a->deadline = tsc; /* 0 is "none" for both */
+    a->tsc_deadline = a->deadline = tsc, timers_moved = true; /* 0 is "none" for both */
     if (tsc) clock_cut(c, tsc);
 }
-static uint64_t timers(void) /* fires those that are due; returns when the next one is */
+/* Fires the timers that are due; returns when the next one is. It is asked before every turn, and a processor that
+   waits for another with "pause" hands its turn on at once, so mostly nothing is due and nothing was set since the
+   last look: then the answer is the last one, and no timer is looked at. */
+static uint64_t timers(void)
 {
+    static uint64_t soonest, dev_next; /* dev_next: when a device next has something to do by the clock */
     uint64_t next = UINT64_MAX;
+    if (!timers_moved && vclock < soonest) return soonest;
+    timers_moved = false;
+    if (dev_next <= vclock) {
+        pthread_mutex_lock(&dev_lock);
+        dev_next = pc_due(vclock);
+        pthread_mutex_unlock(&dev_lock);
+    }
     for (int i = 0; i < opts.ncpu; i++) {
         Cpu *c = &cpus[i];
         Lapic *a = &c->apic;
@@ -171,47 +185,56 @@ static uint64_t timers(void) /* fires those that are due; returns when the next 
         }
         if (a->deadline) next = MIN(next, a->deadline);
     }
-    return next;
+    return soonest = MIN(next, dev_next);
 }
 
-/* The I/O APIC: twenty-four lines in, each with an entry saying which vector it is and which processor gets it. */
-static struct {
-    uint32_t sel;
-    uint64_t entry[24];
-    bool line[24];
-} io;
-static void ioapic_service(unsigned pin)
+/* The I/O APICs: lines in, each with an entry saying which vector it is and which processor gets it. The small PC has
+   one, of twenty-four lines; the desk machine a second, whose lines are numbered on from the first's. */
+typedef struct {
+    uint64_t base;
+    uint32_t id, first, pins, sel; /* first: its first line's number among all the machine's */
+    uint64_t entry[32];
+    bool line[32];
+} Ioapic;
+static Ioapic ios[2] = {{.base = IOAPIC_BASE, .pins = 24}, {.base = IOAPIC_BASE + 0x1000, .id = 33, .first = 24, .pins = 32}};
+static int nio = 1;
+static void ioapic_service(Ioapic *o, unsigned pin)
 {
-    uint64_t e = io.entry[pin];
+    uint64_t e = o->entry[pin];
     bool level = e >> 15 & 1;
-    unsigned dest = (unsigned)(e >> 56);
-    if ((e >> 16 & 1) || !io.line[pin] || (level && (e >> 14 & 1)) || dest >= (unsigned)opts.ncpu) return;
-    if (level) io.entry[pin] |= 1 << 14; /* nothing more from this line until its handler says it is done */
-    apic_raise(&cpus[dest], e & 0xff, level);
+    int cpu = cpu_of_apic((uint32_t)(e >> 56));
+    if ((e >> 16 & 1) || !o->line[pin] || (level && (e >> 14 & 1)) || cpu < 0) return;
+    if (level) o->entry[pin] |= 1 << 14; /* nothing more from this line until its handler says it is done */
+    apic_raise(&cpus[cpu], e & 0xff, level);
 }
-static void ioapic_line(unsigned pin, bool level)
+static void ioapic_line(unsigned irq, bool level)
 {
-    bool was = io.line[pin];
-    io.line[pin] = level;
-    if (level && (!was || (io.entry[pin] >> 15 & 1))) ioapic_service(pin);
+    for (Ioapic *o = ios; o < ios + nio; o++) {
+        unsigned pin = irq - o->first;
+        if (irq < o->first || pin >= o->pins) continue;
+        bool was = o->line[pin];
+        o->line[pin] = level;
+        if (level && (!was || (o->entry[pin] >> 15 & 1))) ioapic_service(o, pin);
+    }
 }
 static void ioapic_eoi(unsigned vec)
 {
-    for (unsigned pin = 0; pin < 24; pin++)
-        if ((io.entry[pin] & 0xff) == vec && (io.entry[pin] >> 14 & 1)) io.entry[pin] &= ~(1ull << 14), ioapic_service(pin);
+    for (Ioapic *o = ios; o < ios + nio; o++)
+        for (unsigned pin = 0; pin < o->pins; pin++)
+            if ((o->entry[pin] & 0xff) == vec && (o->entry[pin] >> 14 & 1)) o->entry[pin] &= ~(1ull << 14), ioapic_service(o, pin);
 }
-static uint32_t ioapic_reg(uint32_t reg, bool write, uint32_t v)
+static uint32_t ioapic_reg(Ioapic *o, uint32_t reg, bool write, uint32_t v)
 {
-    if (reg >= 0x10 && reg < 0x40) {
+    if (reg >= 0x10 && reg < 0x10 + 2 * o->pins) {
         unsigned pin = (reg - 0x10) / 2, half = reg & 1;
         if (write) {
-            uint64_t keep = io.entry[pin] & (1 << 14);
-            io.entry[pin] = half ? (io.entry[pin] & 0xffffffff) | (uint64_t)v << 32 : (io.entry[pin] & ~0xffffffffull) | (v & ~(1u << 14 | 1u << 12)) | keep;
-            if (io.entry[pin] >> 15 & 1) ioapic_service(pin); /* a level line that was waiting behind its mask */
+            uint64_t keep = o->entry[pin] & (1 << 14);
+            o->entry[pin] = half ? (o->entry[pin] & 0xffffffff) | (uint64_t)v << 32 : (o->entry[pin] & ~0xffffffffull) | (v & ~(1u << 14 | 1u << 12)) | keep;
+            if (o->entry[pin] >> 15 & 1) ioapic_service(o, pin); /* a level line that was waiting behind its mask */
         }
-        return (uint32_t)(io.entry[pin] >> (half ? 32 : 0));
+        return (uint32_t)(o->entry[pin] >> (half ? 32 : 0));
     }
-    return reg == 1 ? 0x170020 : 0; /* version 20h, 24 entries */
+    return reg == 0 ? o->id << 24 : reg == 1 ? (o->pins - 1) << 16 | (opts.desk ? 0x21 : 0x20) : 0; /* its id; its version and how many entries */
 }
 bool apic_mmio(Cpu *c, uint64_t pa, bool write, int n, uint64_t *v)
 {
@@ -224,14 +247,17 @@ bool apic_mmio(Cpu *c, uint64_t pa, bool write, int n, uint64_t *v)
             *v = (uint32_t)apic_read(c, pa & 0xff0) >> 8 * (pa & 3);
         return true;
     }
-    if ((pa & ~0xfffull) == IOAPIC_BASE) {
+    for (Ioapic *o = ios; o < ios + nio; o++) {
+        if ((pa & ~0xfffull) != o->base) continue;
         if ((pa & 0xff) == 0) {
-            if (write) io.sel = (uint32_t)*v & 0xff;
-            else *v = io.sel;
+            if (write) o->sel = (uint32_t)*v & 0xff;
+            else *v = o->sel;
         } else if ((pa & 0xff) == 0x10) {
-            uint32_t r = ioapic_reg(io.sel, write, (uint32_t)*v);
+            uint32_t r = ioapic_reg(o, o->sel, write, (uint32_t)*v);
             if (!write) *v = r;
-        } else if (!write)
+        } else if ((pa & 0xff) == 0x40 && write) /* "that vector's handler is done", said here instead of at the local APIC */
+            ioapic_eoi((uint32_t)*v & 0xff);
+        else if (!write)
             *v = 0;
         (void)n;
         return true;
@@ -256,11 +282,11 @@ static pthread_t emu_thread;
 static void ext_do(Ext e)
 {
     if (!e.msi) {
-        if (e.irq >= 0 && e.irq < 24) ioapic_line((unsigned)e.irq, e.level);
+        if (e.irq >= 0) ioapic_line((unsigned)e.irq, e.level);
         return;
     }
-    unsigned dest = e.addr >> 12 & 0xff;
-    if (dest < (unsigned)opts.ncpu && (e.data >> 8 & 6) == 0) apic_raise(&cpus[dest], e.data & 0xff, false);
+    int cpu = cpu_of_apic(e.addr >> 12 & 0xff);
+    if (cpu >= 0 && (e.data >> 8 & 6) == 0) apic_raise(&cpus[cpu], e.data & 0xff, false);
 }
 static void ext_take(Ext e)
 {
@@ -329,7 +355,9 @@ void emu_run(void)
     emu_thread = pthread_self(), atomic_store(&started, true);
     if (!(cpus = calloc((size_t)opts.ncpu, sizeof *cpus))) die("no memory for the processors");
     for (int i = 0; i < opts.ncpu; i++) cpus[i].id = i, cpu_reset(&cpus[i]), cpus[i].wait_sipi = i != 0;
-    for (unsigned pin = 0; pin < 24; pin++) io.entry[pin] = 1 << 16;
+    if (opts.desk) nio = 2, ios[0].id = 32;
+    for (Ioapic *o = ios; o < ios + nio; o++)
+        for (unsigned pin = 0; pin < o->pins; pin++) o->entry[pin] = 1 << 16;
     if (opts.jit && !jit_init()) die("-jit: this microemu was built without the translator (make MICROC=DIR, where microc is)");
     /* the first processor: in long mode already, on the page tables boot.c built, at the kernel's entry; the others wait,
        as on a real machine, for it to start them */
@@ -353,6 +381,7 @@ void emu_run(void)
                 if (!(c->irq && (c->rflags & IF)) && !c->nmi_pending) continue;
                 c->halted = false;
             }
+            running = c;
             cpu_run(c, (int64_t)MIN(next - vclock, (uint64_t)QUANTUM));
             vclock += (uint64_t)(c->turn - c->left), ran_total += (uint64_t)(c->turn - c->left);
             c->turn = c->left = 0;
