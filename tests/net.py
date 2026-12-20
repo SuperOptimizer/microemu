@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""net.py SOCKET static|dhcp|panic [LOG]: the other end of microemu's -net cable, for tests/net.sh.
+"""net.py SOCKET static|dhcp|panic|tcp [LOG]: the other end of microemu's -net cable, for tests/net.sh.
 
 A machine at 192.0.2.2 on the guest's network, and the gateway to the rest. It answers ARP and echo requests, gives out
 192.0.2.15 by DHCP, collects what the guest's network console sends (UDP to port 6666), and does to the guest what each
@@ -10,6 +10,10 @@ test is about. It ends when the guest has said its last line, or after two minut
   dhcp    the guest asks for an address, is given one for eight seconds and has to keep it; its four echo requests to
           a machine beyond the gateway are answered
   panic   the guest faults on purpose: the report has to arrive
+  tcp     the guest runs /bin/net, which connects to port 7777 here, sends 300000 bytes and wants them back with every
+          byte changed. Every fortieth segment of its data is thrown away the first time it comes, and one of ours is
+          sent after the ones that follow it, so both ends have to send again. A datagram to port 7778 is answered,
+          and a connection to port 7779 refused.
 """
 import os
 import socket
@@ -81,6 +85,82 @@ def typed(text, src=IP):
 
 
 PAYLOAD = bytes(range(64, 120))
+M = 0xFFFFFFFF
+T = None  # the one connection: what has come, what is going back
+
+
+def tcp(sport, seq, ack, flags, data=b"", opts=b""):
+    h = struct.pack(">HHIIBBHHH", 7777 if sport is None else sport[0], sport[1] if sport else T["port"], seq & M, ack & M,
+                    (20 + len(opts)) // 4 << 4, flags, 65535, 0, 0) + opts
+    c = csum(IP + GUEST_IP + struct.pack(">HH", 6, len(h) + len(data)) + h + data)
+    send(GUEST_MAC, 0x0800, ip(IP, GUEST_IP, 6, h[:16] + struct.pack(">H", c) + h[18:] + data))
+
+
+def tcp_pump():  # what goes back: sixteen segments ahead of what is acknowledged, and again from there after a silence
+    if T is None or T["out"] is None or "tcp echoed" in seen:
+        return
+    out, start = T["out"], T["iss"] + 1
+    if T["sent"] > T["acked"] and time.time() - T["progress"] > 0.3:
+        T["sent"], T["progress"] = T["acked"], time.time()
+        seen.add("we resent")
+    while T["sent"] < len(out) and T["sent"] - T["acked"] < 16 * 1400:
+        at = T["sent"]
+        T["sent"] = min(at + 1400, len(out))
+        if at == 5 * 1400 and "skipped" not in seen:
+            seen.add("skipped")  # this one goes after those that follow it
+            continue
+        tcp(None, start + at, T["rcv_nxt"], 0x18, out[at : T["sent"]])
+    if T["sent"] == len(out) and T["acked"] >= len(out) and time.time() - T["fin_at"] > 0.3:
+        T["fin_at"] = time.time()
+        tcp(None, start + len(out), T["rcv_nxt"], 0x11)
+
+
+def tcp_in(sip, d):
+    global T
+    sport, dport, seq, ackn, off, flags = struct.unpack(">HHIIBB", d[:14])
+    data = d[(off >> 4) * 4 :]
+    if csum(sip + IP + struct.pack(">HH", 6, len(d)) + d):
+        problems.append("a TCP checksum that does not add up")
+        return
+    if dport != 7777:
+        if flags & 2:
+            tcp((dport, sport), 0, seq + 1, 0x14)  # nobody here
+            seen.add("refused")
+        return
+    if flags & 2:
+        if T is None or T["irs"] != seq:
+            T = {"port": sport, "irs": seq, "rcv_nxt": (seq + 1) & M, "iss": 5000, "data": bytearray(), "n": 0, "dropped": set(), "out": None,
+                 "sent": 0, "acked": 0, "progress": time.time(), "fin_at": 0}
+        tcp(None, T["iss"], T["rcv_nxt"], 0x12, opts=bytes([2, 4, 5, 180]))
+        return
+    if T is None or sport != T["port"]:
+        return
+    if flags & 4:
+        problems.append("the guest reset the connection")
+        return
+    if flags & 16 and T["out"] is not None:
+        acked = (ackn - T["iss"] - 1) & M
+        if acked == len(T["out"]) + 1:
+            seen.add("tcp echoed")
+        elif T["acked"] < acked <= len(T["out"]):
+            T["acked"], T["progress"] = acked, time.time()
+    if data and seq == T["rcv_nxt"]:
+        T["n"] += 1
+        if T["n"] % 40 == 0 and seq not in T["dropped"]:
+            T["dropped"].add(seq)  # lost, for all the guest can tell
+            return
+        if seq in T["dropped"]:
+            seen.add("the guest resent")
+        T["data"] += data
+        T["rcv_nxt"] = (seq + len(data)) & M
+    if flags & 1 and (seq + len(data)) & M == T["rcv_nxt"] and T["out"] is None:
+        T["rcv_nxt"] = (T["rcv_nxt"] + 1) & M
+        T["out"] = bytes(b ^ 0x5A for b in T["data"])
+        if len(T["out"]) != 300000:
+            problems.append("%d bytes came by TCP, not 300000" % len(T["out"]))
+    if data or flags & 1:
+        tcp(None, T["iss"] + 1 + T["sent"] if T["out"] is not None else T["iss"] + 1, T["rcv_nxt"], 0x10)
+    tcp_pump()
 
 
 def on_log_static():
@@ -143,6 +223,8 @@ def frame(f):
         elif kind == 0:
             problems.append("an echo reply nobody asked for")
         return
+    if proto == 6 and mode == "tcp" and dip == IP:
+        tcp_in(sip, d)
     if proto != 17:
         return
     sport, dport, ulen, c = struct.unpack(">HHHH", d[:8])
@@ -154,6 +236,9 @@ def frame(f):
         log += data
         if mode == "static":
             on_log_static()
+    elif dport == 7778 and data == b"marco":
+        send(src, 0x0800, udp(IP, sip, 7778, sport, b"polo"))
+        seen.add("udp answered")
     elif dport == 67 and sport == 68 and mode == "dhcp":
         opts, at = {}, 240
         while at < len(data) and data[at] != 255:
@@ -180,13 +265,14 @@ def frame(f):
             send(GUEST_MAC, 0x0800, udp(IP, GUEST_IP, 67, 68, dhcp_reply(req, 5, 8)))
 
 
-LAST = {"static": b"power: off", "dhcp": b"power: off", "panic": b"backtrace: "}[mode]
+LAST = {"static": b"power: off", "dhcp": b"power: off", "panic": b"backtrace: ", "tcp": b"power: off"}[mode]
 end, done = time.time() + 120, None
 while time.time() < end and (done is None or time.time() < done):
     try:
         frame(sock.recv(65536))
     except socket.timeout:
         pass
+    tcp_pump()
     if done is None and LAST in log and log.endswith(b"\n"):
         done = time.time() + 0.5  # and what comes after it
 
@@ -200,6 +286,8 @@ want = {
     "dhcp": (["discover", "request", "renewed", "renewed twice", "pinged 1", "pinged 2", "pinged 3", "pinged 4", "announced"],
              ["net0: 192.0.2.15/24, gateway 192.0.2.2 (from 192.0.2.2 by DHCP, for 8 s)", "power: the power button", "power: off"]),
     "panic": ([], ["] micros\n", "panic: page fault", "backtrace: "]),
+    "tcp": (["tcp echoed", "the guest resent", "skipped", "we resent", "udp answered", "refused"],
+            ["net: wire ok", "init: /bin/net ended, exit status 0", "power: off"]),
 }[mode]
 problems += ["the guest never did this: " + s for s in want[0] if s not in seen]
 problems += ["the console never said: " + s.strip() for s in want[1] if s not in text]

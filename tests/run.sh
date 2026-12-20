@@ -39,7 +39,7 @@ in=$t/keys boot test -m 1G -smp 4 -disk "$t/disk.img" -append "test tty"
 wait
 grep -a -e '\] test' -e '^glibc' -e '^tty: ok' -e '^files' -e '^procs' -e '^threads' -e '^signals: [oF]' "$t/test.log" | tail -n 30
 [ "$status" -eq 0 ] && grep -aq '\] tests: all passed$' "$t/test.log" || fail "the self tests" test
-for line in 'tty: ok, a line and then the keys abc$' 'files: ok$' 'procs: ok$' 'threads: ok ' 'signals: ok$'; do # what its programs say
+for line in 'tty: ok, a line and then the keys abc$' 'files: ok$' 'procs: ok$' 'threads: ok ' 'signals: ok$' 'net: ok$'; do # what its programs say
     grep -aq "^$line" "$t/test.log" || fail "the test programs did not say \"$line\"" test
 done
 boot panic -m 512M -smp 2 -append "test=panic"

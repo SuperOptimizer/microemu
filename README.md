@@ -146,17 +146,19 @@ bytes. It stays in xAPIC mode, measures the counter against the HPET (999.999 MH
 32 processors by their APIC ids, turns ACPI mode on, finds the three disks behind the bridges, passes all its self
 tests, leaves the two disks that are not its test disk exactly as they were, and turns the machine off itself
 (status 0). Then the power button five seconds into a run, which the kernel notices and obeys, and a restart (status
-122). By the interpreter and with the translator; `make same MACHINE=desk`: the same 989,858,787 instructions and
+122). By the interpreter and with the translator; `make same MACHINE=desk`: the same 1,567,900,111 instructions and
 the same log both ways. The kernel's other ways to measure the counter, asked for by name, agree: 999.992 MHz by the
 power-management timer, 1000.000 by the 8254.
-**The network.** `make net`: three boots with `tests/net.py` at the other end of the cable, a machine at 192.0.2.2
+**The network.** `make net`: four boots with `tests/net.py` at the other end of the cable, a machine at 192.0.2.2
 that is also the gateway and the DHCP server, and that checks every frame it is sent (lengths, the IP, ICMP and UDP
 checksums, who it was addressed to). With an address from the command line micros announces it, answers ARP and an
 echo request, sends its console from the first line of the boot, and has its terminal program typed at through the
 console's port, while a stranger's datagram, two with wrong checksums, a fragment, an echo request for another
 address and a two-byte frame are ignored. With none it gets one by DHCP for eight seconds, renews it twice, reaches
-a machine beyond the gateway four times and is turned off by the power button. On the small machine it faults on
-purpose and the panic's report arrives over the network. By the interpreter and with the translator.
+a machine beyond the gateway four times and is turned off by the power button. A program of micros's then uses
+sockets across the cable: 300,000 bytes by TCP to the script, which throws away every fortieth segment the first time
+and sends one of its own out of turn, and wants them back changed; a datagram answered; a connection refused. On
+the small machine it faults on purpose and the panic's report arrives over the network. By the interpreter and with the translator.
 It found one thing in micros, which looked for `_S5_` only where sixteen more bytes followed it and so missed it in a
 table that ends there; and one here: the loop that gives the processors their turns looked at every processor's timer
 before every turn, and a processor that waits for another with `pause` gives its turn up at once, so 32 processors
