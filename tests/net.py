@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""net.py SOCKET static|dhcp|panic|tcp [LOG]: the other end of microemu's -net cable, for tests/net.sh.
+"""net.py SOCKET static|dhcp|panic|tcp|offload [LOG]: the other end of microemu's -net cable, for tests/net.sh.
 
 A machine at 192.0.2.2 on the guest's network, and the gateway to the rest. It answers ARP and echo requests, gives out
 192.0.2.15 by DHCP, collects what the guest's network console sends (UDP to port 6666), and does to the guest what each
@@ -14,6 +14,8 @@ test is about. It ends when the guest has said its last line, or after two minut
           byte changed. Every fortieth segment of its data is thrown away the first time it comes, and one of ours is
           sent after the ones that follow it, so both ends have to send again. A datagram to port 7778 is answered,
           and a connection to port 7779 refused.
+  offload the same with a guest that leaves TCP's checksums and the cutting into segments to its card: nothing that
+          comes here may show it
 """
 import os
 import socket
@@ -22,6 +24,8 @@ import sys
 import time
 
 path, mode = sys.argv[1], sys.argv[2]
+offload = mode == "offload"
+mode = "tcp" if offload else mode
 logfile = sys.argv[3] if len(sys.argv) > 3 else None
 MAC, IP = bytes.fromhex("525400000002"), bytes([192, 0, 2, 2])
 GUEST_MAC, GUEST_IP, FAR_IP, STRANGER_IP = bytes.fromhex("02006d656d75"), bytes([192, 0, 2, 15]), bytes([198, 51, 100, 9]), bytes([192, 0, 2, 99])
@@ -192,6 +196,8 @@ def frame(f):
         problems.append("a frame from " + src.hex())
     if len(f) < 60:
         problems.append("a frame of %d bytes, less than the least there may be" % len(f))
+    if len(f) > 1514:
+        problems.append("a frame of %d bytes, more than the most there may be" % len(f))
     p = f[14:]
     if kind == 0x0806:
         op, sha, spa, tpa = struct.unpack(">H", p[6:8])[0], p[8:14], p[14:18], p[24:28]
@@ -295,5 +301,7 @@ if mode == "dhcp" and text.count("ping: 198.51.100.9 answers in ") != 4:
     problems.append("%d of 4 echo requests were answered as far as the guest could tell" % text.count("ping: 198.51.100.9 answers in "))
 if mode == "static" and ("not from the console" in text or "a wrong checksum" in text or "bad\n" in text or "cut\n" in text or "pinged us" in seen):
     problems.append("something that should have been ignored was not")
+if offload and "RTL8126" in text and "are left to the card" not in text:
+    problems.append("the guest leaves nothing to its card")
 print("peer: " + ("FAIL: " + "; ".join(sorted(set(problems))) if problems else "ok"))
 sys.exit(1 if problems else 0)

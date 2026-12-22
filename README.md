@@ -77,7 +77,9 @@ them everything else is built all the same and `-jit` says what is missing.
 - **Network card:** a Realtek RTL8126 (`rtl8126.c`), the desk machine's, as far as a driver needs it to be one: reset,
   the two rings of descriptors and the bit that says there is something to send, the receive filter and the gate in
   front of it, interrupts by MSI-X with their mask and status, the windows onto the MAC's and the PHY's further
-  registers, the link and its speed; the rest of its 64 KiB of registers are kept and read back. Its cable is a Unix
+  registers, the link and its speed; IP's, TCP's and UDP's checksums, done on the way out and checked on the way in, and
+  TCP's data cut into segments, for a driver that asks for that (one that asks for what a card could not do is told);
+  the rest of its 64 KiB of registers are kept and read back. Its cable is a Unix
   datagram socket, a frame a datagram: `-net PATH` binds PATH and sends to PATH.peer, where the other end (a script,
   another microemu's peer) is bound. Without `-net` the desk machine's card is there with its link down.
 - **Leaving:** a write to port 0xf4 ends the emulator with that status.
@@ -149,7 +151,7 @@ tests, leaves the two disks that are not its test disk exactly as they were, and
 122). By the interpreter and with the translator; `make same MACHINE=desk`: the same 1,567,900,111 instructions and
 the same log both ways. The kernel's other ways to measure the counter, asked for by name, agree: 999.992 MHz by the
 power-management timer, 1000.000 by the 8254.
-**The network.** `make net`: four boots with `tests/net.py` at the other end of the cable, a machine at 192.0.2.2
+**The network.** `make net`: five boots with `tests/net.py` at the other end of the cable, a machine at 192.0.2.2
 that is also the gateway and the DHCP server, and that checks every frame it is sent (lengths, the IP, ICMP and UDP
 checksums, who it was addressed to). With an address from the command line micros announces it, answers ARP and an
 echo request, sends its console from the first line of the boot, and has its terminal program typed at through the
@@ -157,7 +159,8 @@ console's port, while a stranger's datagram, two with wrong checksums, a fragmen
 address and a two-byte frame are ignored. With none it gets one by DHCP for eight seconds, renews it twice, reaches
 a machine beyond the gateway four times and is turned off by the power button. A program of micros's then uses
 sockets across the cable: 300,000 bytes by TCP to the script, which throws away every fortieth segment the first time
-and sends one of its own out of turn, and wants them back changed; a datagram answered; a connection refused. On
+and sends one of its own out of turn, and wants them back changed; a datagram answered; a connection refused. Then the same with `offload=on`, where micros
+leaves checksums and segments to the card. On
 the small machine it faults on purpose and the panic's report arrives over the network. By the interpreter and with the translator.
 It found one thing in micros, which looked for `_S5_` only where sixteen more bytes followed it and so missed it in a
 table that ends there; and one here: the loop that gives the processors their turns looked at every processor's timer
@@ -183,7 +186,8 @@ take 7 s with the translator where they took 38.
   written for the card (Linux's r8169, read for the registers and their order, not copied) show a driver to rely on,
   and micros's driver was then written against the model, so the two agree with each other and neither has met the
   hardware. The many settings a driver gives the card at start are stored and not checked; there is no PHY beyond its
-  control, status and speed registers; no checksum or segmentation offload, one queue, no statistics. With KVM's
+  control, status and speed registers; one queue, no statistics. How the card is asked for checksums and segments, and
+  what it says of a frame that came in, is from Linux's driver as well, and so is what is refused here; IPv4 only. With KVM's
   processors the card has not run at all (`make net` uses the interpreter).
 - The NVMe commands micros does not send: queue deletion, flush, get features, a PRP list that continues in a second
   page.

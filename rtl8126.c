@@ -11,6 +11,10 @@
      control register can switch the link off;
    - who it is (0x40), its address (0, and for good at 0x19e0), whether the link is up (0x6c), and the bits a driver
      waits for after asking the card to stop (0xd3, 0xe2), which are always as it hopes.
+   A descriptor can ask for work on the frame it is of: IP's and TCP's or UDP's checksum, or that what follows TCP's
+   header is cut into segments, each with the headers put right for it. Of a frame that came in, the card says whether
+   it was TCP or UDP and whether the checksums were right, if a driver has switched that on (0xe0 bit 5). A driver
+   that asks for something no card could do loses the frame and is told so on stderr, once.
    Its registers are its third BAR, behind one of I/O ports, as on the card.
 
    The cable ends in a Unix datagram socket, a frame a datagram: -net PATH binds PATH and sends to PATH.peer, where
@@ -20,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include "emu.h"
@@ -27,21 +32,28 @@
 enum {
     REGS = 0x10000,
     MAC0 = 0x00, MAR0 = 0x08, TX_RING = 0x20, CMD = 0x37, IMR = 0x38, ISR = 0x3c, TXCFG = 0x40, RXCFG = 0x44, PHYSTATUS = 0x6c, TXPOLL = 0x90,
-    OCPDR = 0xb0, GPHY_OCP = 0xb8, MCU = 0xd3, INTR_MITIGATE = 0xe2, RX_RING = 0xe4, MISC = 0xf0, MAC0_BKP = 0x19e0,
+    OCPDR = 0xb0, GPHY_OCP = 0xb8, MCU = 0xd3, CPLUS = 0xe0, INTR_MITIGATE = 0xe2, RX_RING = 0xe4, MISC = 0xf0, MAC0_BKP = 0x19e0,
     CMD_RESET = 0x10, CMD_RX = 0x08, CMD_TX = 0x04,
     RX_OK = 1 << 0, TX_OK = 1 << 2, RX_OVERFLOW = 1 << 4, LINK_CHG = 1 << 5,
     OWN = 1u << 31, RING_END = 1 << 30, FIRST = 1 << 29, LAST = 1 << 28,
+    /* a descriptor's first word on the way out: cut it up, TCP's header being at bits 18 to 24. The second: the size of the segments from bit 18; or
+       with no cutting, the checksums to do, the header being at bits 18 to 27 */
+    CUT = 1 << 26, DO_IP = 1 << 29, DO_TCP = 1 << 30,
+    RX_SUM = 1 << 5, /* in CPLUS */
+    IS_UDP = 1 << 18, IS_TCP = 1 << 17, BAD_IP = 1 << 16, BAD_UDP = 1 << 15, BAD_TCP = 1 << 14, /* the first word on the way in */
     XID = 0x649,       /* an RTL8126A */
     BMCR = 0xa400 / 2, /* the PHY's control register, among its registers by address / 2 */
     PHYSR = 0xa434 / 2,
     MAXFRAME = 16384,
+    MAXCUT = 64000, MAXSEGS = 64, /* what is to be cut up, and into how many (Linux asks for no more) */
 };
+#define DO_UDP (1u << 31)
 typedef struct {
     PciFn *pci;
     uint8_t r[REGS];
     uint16_t ocp[0x8000], phy[0x8000];
     uint32_t isr, tx_at, rx_at;
-    bool cable, link;
+    bool cable, link, told;
     int fd;
     struct sockaddr_un peer;
     pthread_mutex_t lock; /* the frames that have come in and the guest has not been given */
@@ -78,10 +90,70 @@ static uint32_t crc32(const uint8_t *p, size_t len) /* the frame check sequence 
     return ~c;
 }
 
+static uint32_t get16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; } /* as on the wire */
+static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8), p[1] = (uint8_t)v; }
+static uint32_t sum(const uint8_t *p, size_t n, uint32_t s) /* the Internet checksum, before it is inverted */
+{
+    for (; n > 1; p += 2, n -= 2) s += get16(p);
+    if (n) s += (uint32_t)p[0] << 8;
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    return s;
+}
+/* Whether a frame is a whole IPv4 datagram of TCP's or UDP's: then where that starts, else 0. */
+static size_t inner(const uint8_t *f, size_t len)
+{
+    if (len < 34 || get16(f + 12) != 0x0800 || f[14] >> 4 != 4 || (get16(f + 20) & 0x3fff)) return 0;
+    size_t at = 14 + (f[14] & 15) * 4u, end = 14 + get16(f + 16), least = f[23] == 6 ? 20 : 8;
+    return (f[23] == 6 || f[23] == 17) && at >= 34 && end <= len && at + least <= end ? at : 0;
+}
+static uint32_t sum_inner(const uint8_t *f, size_t at) /* 0xffff if it is right */
+{
+    uint32_t n = 14 + get16(f + 16) - (uint32_t)at;
+    return sum(f + at, n, sum(f + 26, 8, f[23] + n));
+}
+static void do_sums(uint8_t *f, size_t at)
+{
+    uint8_t *c = f + at + (f[23] == 6 ? 16 : 6);
+    put16(f + 24, 0), put16(f + 24, ~sum(f + 14, at - 14, 0));
+    put16(c, 0), put16(c, ~sum_inner(f, at));
+    if (f[23] == 17 && !get16(c)) put16(c, 0xffff); /* (0 would say "no checksum") */
+}
+/* A frame onto the cable, with what its descriptor asks for done to it. False: no card could do that. */
+static bool put(Rtl *n, uint8_t *f, size_t len, uint32_t one, uint32_t two)
+{
+    const struct sockaddr *to = (struct sockaddr *)&n->peer;
+    uint32_t sums = two & (DO_IP | DO_TCP | DO_UDP);
+    if (!(one & CUT)) {
+        if (sums) { /* (Linux knows of cards of this family that get it wrong in a frame of less than 60 bytes) */
+            size_t at = inner(f, len);
+            if (!at || at != (two >> 18 & 0x3ff) || sums != (DO_IP | (f[23] == 6 ? DO_TCP : DO_UDP)) || len < 60) return false;
+            do_sums(f, at);
+        }
+        sendto(n->fd, f, len, MSG_DONTWAIT, to, sizeof n->peer); /* (nobody there: the frame is lost, as on a wire) */
+        return true;
+    }
+    uint8_t s[2048];
+    size_t at = inner(f, len), mss = two >> 18 & 0x7ff, head = at + (at ? f[at + 12] >> 4 : 0) * 4u;
+    if (!at || f[23] != 6 || at != (one >> 18 & 0x7f) || head < at + 20 || !mss || head + mss > sizeof s || 14 + get16(f + 16) != len) return false;
+    if (len <= head || len > MAXCUT || (len - head + mss - 1) / mss > MAXSEGS) return false;
+    uint32_t seq = get16(f + at + 4) << 16 | get16(f + at + 6), id = get16(f + 18);
+    for (size_t off = head; off < len; off += mss, id++) {
+        size_t k = MIN(mss, len - off);
+        uint32_t q = seq + (uint32_t)(off - head);
+        memcpy(s, f, head), memcpy(s + head, f + off, k);
+        put16(s + 16, (uint32_t)(head - 14 + k)), put16(s + 18, id);
+        put16(s + at + 4, q >> 16), put16(s + at + 6, q);
+        if (off + k < len) s[at + 13] &= (uint8_t)~9; /* FIN and PSH are the last one's */
+        do_sums(s, at);
+        if (sendto(n->fd, s, head + k, 0, to, sizeof n->peer) < 0) break; /* it waits for room at the other end, but not for long: they all come at once */
+    }
+    return true;
+}
 /* What the driver left in the transmit ring: each frame is one or more descriptors, the first and last marked. */
 static void transmit(Rtl *n)
 {
-    static uint8_t frame[MAXFRAME];
+    static uint8_t frame[1 << 16];
+    static uint32_t one, two; /* the words of its first descriptor */
     size_t len = 0;
     bool any = false, whole = true;
     if (!(n->r[CMD] & CMD_TX)) return;
@@ -90,11 +162,13 @@ static void transmit(Rtl *n)
         if (!d || !(d[0] & OWN)) break;
         uint32_t l = d[0] & 0xffff;
         const void *p = gpa(d[2] | (uint64_t)d[3] << 32, l);
-        if (d[0] & FIRST) len = 0, whole = true;
+        if (d[0] & FIRST) len = 0, whole = true, one = d[0], two = d[1];
         if (p && len + l <= sizeof frame) memcpy(frame + len, p, l), len += l;
         else whole = false;
-        if ((d[0] & LAST) && whole && len >= 14 && n->link)
-            sendto(n->fd, frame, len, MSG_DONTWAIT, (struct sockaddr *)&n->peer, sizeof n->peer); /* (nobody there: the frame is lost, as on a wire) */
+        if ((d[0] & LAST) && whole && len >= 14 && n->link && !put(n, frame, len, one, two) && !n->told) {
+            n->told = true;
+            fprintf(stderr, "\nmicroemu: the network card was asked for what it cannot do to a frame of %zu bytes (%08x %08x); it is lost\n", len, one, two);
+        }
         n->tx_at = d[0] & RING_END ? 0 : n->tx_at + 1;
         d[0] &= ~OWN;
         any = true;
@@ -123,7 +197,13 @@ static void receive(Rtl *n, const uint8_t *f, size_t len)
     jit_wrote(p, total);
     d[1] = 0;
     n->rx_at = d[0] & RING_END ? 0 : n->rx_at + 1;
-    d[0] = (d[0] & RING_END) | FIRST | LAST | (uint32_t)total;
+    size_t at = n->r[CPLUS] & RX_SUM ? inner(p, body) : 0;
+    uint32_t seen = 0;
+    if (at) {
+        bool tcp = p[23] == 6, unsummed = !tcp && !get16(p + at + 6);
+        seen = (tcp ? IS_TCP : IS_UDP) | (sum(p + 14, at - 14, 0) != 0xffff ? BAD_IP : 0) | (!unsummed && sum_inner(p, at) != 0xffff ? tcp ? BAD_TCP : BAD_UDP : 0);
+    }
+    d[0] = (d[0] & RING_END) | FIRST | LAST | seen | (uint32_t)total;
     event(n, RX_OK);
 }
 static void deliver(void *arg) /* on the machine's thread: what the wire's thread has collected */
@@ -247,6 +327,8 @@ void rtl8126_add(int bdf, const char *path)
     strcpy(me.sun_path, path), snprintf(n->peer.sun_path, sizeof n->peer.sun_path, "%s.peer", path);
     unlink(path);
     if ((n->fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0)) < 0 || bind(n->fd, (struct sockaddr *)&me, sizeof me)) die("-net %s: %s", path, strerror(errno));
+    struct timeval most = {.tv_usec = 100000}; /* that a segment waits (put) */
+    setsockopt(n->fd, SOL_SOCKET, SO_SNDTIMEO, &most, sizeof most);
     n->cable = n->link = true;
     pthread_t th;
     if (pthread_create(&th, nullptr, wire, n)) die("no thread for the network card");
