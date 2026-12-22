@@ -1,8 +1,12 @@
 /* An NVMe controller (1.2, the NVM command set) with one namespace, which is a file: 512-byte blocks, as many as the
    file holds. A command runs when the guest rings its doorbell, on that processor's thread, and has completed by the
-   time the write to the doorbell returns: reads and writes go straight between the file and the guest's own pages. */
+   time the write to the doorbell returns: reads and writes go straight between the file and the guest's own pages.
+   It may ask for some of the guest's memory, as a drive without its own does (the host memory buffer). It has no need of it, but
+   it writes there as it works and looks whether what it wrote before is still there, and at all of it when it has to give it back. If anything
+   has changed the guest has used memory it had given away: that is said on stderr, and the controller fails. */
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -23,13 +27,14 @@ typedef struct {
 } Cpl; /* 16 bytes */
 
 enum {
+    HOST_MEMORY = 0x0d, /* the feature */
     NQ = 17,       /* queue pairs: the admin one and 16 for I/O */
     MAXQ = 1024,   /* entries a queue */
     MDTS = 9,      /* a command moves at most 4 KiB << 9: what one page of PRPs can name */
     LBA_SHIFT = 9,
     BELLS = 0x1000,
     /* a command's status: the kind in bits 8 up, the code below */
-    INVALID_OPCODE = 0x01, INVALID_FIELD = 0x02, TRANSFER_ERROR = 0x04, INVALID_NS = 0x0b, LBA_RANGE = 0x80,
+    INVALID_OPCODE = 0x01, INVALID_FIELD = 0x02, TRANSFER_ERROR = 0x04, INVALID_NS = 0x0b, SEQUENCE_ERROR = 0x0c, LBA_RANGE = 0x80,
     CQ_INVALID = 0x100, QID_INVALID = 0x101, QSIZE_INVALID = 0x102, VECTOR_INVALID = 0x108, DELETE_INVALID = 0x10c,
     WRITE_FAULT = 0x280, READ_ERROR = 0x281,
     NO_REPLY = 0xffff, /* ours: the command stays outstanding */
@@ -50,6 +55,13 @@ typedef struct {
     uint16_t vendor;
     const char *model;
     uint64_t nblocks;
+    const Borrow *ask;
+    struct {
+        uint64_t *cell; /* pairs: anything, and what goes with it in that place */
+        uint64_t n;     /* so many pairs */
+    } *lent;            /* the guest's memory, while we have it; null: we do not */
+    uint32_t nlent, lent_pages;
+    uint64_t lent_list, turn;
     uint32_t cc, csts, aqa;
     uint64_t asq, acq;
     Sq sq[NQ];
@@ -105,6 +117,63 @@ static uint16_t reply(const Cmd *c, const void *data, uint64_t len) /* data to t
     return 0;
 }
 
+/* ---- the guest's memory, lent ---- */
+
+static uint64_t mix(uint64_t v) { return v *= 0x9e3779b97f4a7c15, v ^= v >> 29, v *= 0xbf58476d1ce4e5b9, v ^ v >> 32; }
+static bool intact(Nvme *n, uint64_t *c)
+{
+    if (c[1] == mix(c[0] ^ (uint64_t)c)) return true;
+    fprintf(stderr, "microemu: nvme%d: the guest has written to memory that it had lent to this disk\n", n->number);
+    n->csts |= 2; /* fatal */
+    return false;
+}
+static void set(uint64_t *c, uint64_t v) { c[0] = v, c[1] = mix(v ^ (uint64_t)c); }
+static void use(Nvme *n) /* a few places in it, with every command: others each time */
+{
+    for (int i = 0; n->lent && i < 8; i++) {
+        uint64_t r = mix(++n->turn), *c = n->lent[r % n->nlent].cell + (r >> 16) % n->lent[r % n->nlent].n * 2;
+        if (!intact(n, c)) return;
+        set(c, r), jit_wrote((uint8_t *)c, 16);
+    }
+}
+static void give_back(Nvme *n)
+{
+    bool ok = true;
+    for (uint32_t i = 0; i < n->nlent; i++)
+        for (uint64_t k = 0; ok && k < n->lent[i].n; k++) ok = intact(n, n->lent[i].cell + 2 * k);
+    free(n->lent);
+    n->lent = nullptr, n->nlent = n->lent_pages = 0;
+}
+static uint16_t borrow(Nvme *n, const Cmd *c)
+{
+    struct {
+        uint64_t pa;
+        uint32_t pages, rsv;
+    } *list;
+    if (!n->ask) return INVALID_FIELD;
+    if (!(c->cdw11 & 1)) return give_back(n), 0;
+    if (n->lent) return SEQUENCE_ERROR;
+    uint32_t count = c->cdw15;
+    uint64_t at = (c->cdw13 & ~15u) | (uint64_t)c->cdw14 << 32, sum = 0;
+    if (c->cdw12 < n->ask->least || !count || count > (n->ask->pieces ? n->ask->pieces : 65536)) return INVALID_FIELD;
+    if (!(list = gpa(at, count * sizeof *list))) return TRANSFER_ERROR;
+    if (!(n->lent = calloc(count, sizeof *n->lent))) die("out of memory");
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t pa = list[i].pa, len = list[i].pages * PAGE;
+        bool bad = pa & (PAGE - 1) || !len || list[i].pages < n->ask->piece || !(n->lent[i].cell = gpa(pa, len)) || (at < pa + len && pa < at + count * sizeof *list);
+        for (uint32_t k = 0; k < i; k++) bad |= pa < list[k].pa + list[k].pages * PAGE && list[k].pa < pa + len;
+        if (bad) return free(n->lent), n->lent = nullptr, INVALID_FIELD;
+        n->lent[i].n = len / 16, sum += list[i].pages;
+    }
+    if (sum != c->cdw12) return free(n->lent), n->lent = nullptr, INVALID_FIELD;
+    n->nlent = count, n->lent_pages = c->cdw12, n->lent_list = at;
+    for (uint32_t i = 0; i < count; i++) {
+        for (uint64_t k = 0; k < n->lent[i].n; k++) set(n->lent[i].cell + 2 * k, k);
+        jit_wrote((uint8_t *)n->lent[i].cell, n->lent[i].n * 16);
+    }
+    return 0;
+}
+
 static void put(uint8_t *p, uint64_t v, int n) { memcpy(p, &v, (size_t)n); }
 static void text(uint8_t *p, const char *s, size_t n) /* padded with spaces, as the standard has its strings */
 {
@@ -127,6 +196,7 @@ static uint16_t identify(Nvme *n, const Cmd *c)
         d[77] = MDTS;
         put(d + 80, 0x10200, 4);
         d[512] = 0x66, d[513] = 0x44; /* commands of 64 bytes, completions of 16 */
+        if (n->ask) put(d + 272, n->ask->want, 4), put(d + 276, n->ask->least, 4), put(d + 332, n->ask->piece, 4), put(d + 336, n->ask->pieces, 2); /* (the last two are from 1.4 on) */
         put(d + 516, 1, 4);           /* namespaces */
         d[520] = 1 << 2;              /* it knows dataset management */
         break;
@@ -144,7 +214,15 @@ static uint16_t admin(Nvme *n, const Cmd *c, uint32_t *result)
     switch (c->opc) {
     case 0x06: return identify(n, c);
     case 0x09: /* set features, */
-    case 0x0a: /* get features: only how many queues there may be */
+    case 0x0a: /* get features: how many queues there may be, and the guest's memory */
+        if ((c->cdw10 & 0xff) == HOST_MEMORY) {
+            if (c->opc == 9) return borrow(n, c);
+            if (!n->ask) return INVALID_FIELD;
+            uint8_t d[PAGE] = {};
+            put(d, n->lent_pages, 4), put(d + 4, n->lent_list, 8), put(d + 12, n->nlent, 4);
+            *result = n->lent != nullptr;
+            return reply(c, d, PAGE);
+        }
         if ((c->cdw10 & 0xff) != 7) return INVALID_FIELD;
         *result = (NQ - 2) << 16 | (NQ - 2);
         return 0;
@@ -240,6 +318,8 @@ static void run(Nvme *n)
         while (s->cmd && s->head != s->tail) {
             Cq *q = &n->cq[s->cq];
             if ((q->tail + 1) % q->size == q->head) break; /* until the guest has taken some completions */
+            if (id) use(n);
+            if (n->csts & 2) return;
             Cmd c = s->cmd[s->head];
             s->head = (s->head + 1) % s->size;
             uint32_t result = 0;
@@ -292,6 +372,7 @@ static void reg_write(Nvme *n, uint64_t off, uint32_t v)
     case 0x14: {
         bool was = n->cc & 1;
         n->cc = v;
+        if (was && (!(v & 1) || v >> 14 & 3)) give_back(n);
         if (was && !(v & 1)) memset(n->sq, 0, sizeof n->sq), memset(n->cq, 0, sizeof n->cq), n->csts = 0; /* a reset */
         if (!was && (v & 1)) start(n);
         n->csts = (n->csts & ~0xcu) | (v >> 14 & 3 ? 2 << 2 : 0); /* asked to shut down: done */
@@ -325,7 +406,7 @@ static void nvme_mmio(void *dev, uint64_t off, bool write, int size, void *data)
     }
 }
 
-void nvme_add(int bdf, uint16_t vendor, uint16_t device, const char *model, const char *path)
+void nvme_add(int bdf, uint16_t vendor, uint16_t device, const char *model, const char *path, const Borrow *ask)
 {
     static int number;
     Nvme *n = calloc(1, sizeof *n);
@@ -333,6 +414,6 @@ void nvme_add(int bdf, uint16_t vendor, uint16_t device, const char *model, cons
     if (!n || (n->fd = open(path, O_RDWR | O_CLOEXEC)) < 0 || fstat(n->fd, &st)) die("%s: %s", path, strerror(errno));
     n->nblocks = (uint64_t)st.st_size >> LBA_SHIFT;
     if (!n->nblocks) die("%s: not a block of disk", path);
-    n->vendor = vendor, n->model = model, n->number = number++;
+    n->vendor = vendor, n->model = model, n->number = number++, n->ask = ask;
     n->pci = pci_add(bdf, vendor, device, 0x010802, 0, BELLS + NQ * 8, NQ, nvme_mmio, n);
 }

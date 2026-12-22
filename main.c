@@ -165,7 +165,7 @@ int main(int argc, char **argv)
         desk_init();
     else {
         pci_add(-1, 0x1b36, 0x0008, 0x060000, 0, 0, 0, nullptr, nullptr); /* the host bridge, 00:00.0 */
-        for (int i = 0; i < opts.ndisk; i++) nvme_add(-1, 0x1b36, 0x0010, "microemu NVMe", opts.disk[i]);
+        for (int i = 0; i < opts.ndisk; i++) nvme_add(-1, 0x1b36, 0x0010, "microemu NVMe", opts.disk[i], nullptr);
         if (opts.net) rtl8126_add(-1, opts.net);
     }
     pci_ready();

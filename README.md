@@ -74,7 +74,10 @@ them everything else is built all the same and `-jit` says what is missing.
   machine bridges to more, with devices of several functions, numbered and given addresses as firmware would (`pci.c`).
 - **NVMe:** a controller for each `-disk`, with one namespace, a file; queues created and deleted, reads and writes
   of any length the standard's PRP lists can describe, straight between the file and the guest's pages; blocks the
-  guest says it has no more use for (TRIM) are a hole in the file again (`nvme.c`).
+  guest says it has no more use for (TRIM) are a hole in the file again (`nvme.c`). The desk machine's ask for some of
+  the guest's memory, as disks without their own do (the host memory buffer), each with other limits. They have no
+  need of it, but write there with every command, and look whether what they wrote is still there: a guest that uses
+  memory it has lent is told so, and its disk fails.
 - **Network card:** a Realtek RTL8126 (`rtl8126.c`), the desk machine's, as far as a driver needs it to be one: reset,
   the two rings of descriptors and the bit that says there is something to send, the receive filter and the gate in
   front of it, interrupts by MSI-X with their mask and status, the windows onto the MAC's and the PHY's further
@@ -191,7 +194,7 @@ take 7 s with the translator where they took 38.
   what it says of a frame that came in, is from Linux's driver as well, and so is what is refused here; IPv4 only. With KVM's
   processors the card has not run at all (`make net` uses the interpreter).
 - The NVMe commands micros does not send: queue deletion, flush, get features, a PRP list that continues in a second
-  page.
+  page. How much memory the desk machine's disks ask for is made up: what the real ones say is not known here.
 - The serial port at a real terminal: the tests type through a pipe.
 - Speed. A command to the disk runs on the processor thread that rang the doorbell, under the one device lock.
 

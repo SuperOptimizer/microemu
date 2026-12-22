@@ -54,7 +54,7 @@ if [ -f "$mfs" ] && grep -aq '\] nvme0n1: .*, trim$' "$t/test.log"; then # (a mi
     head -c 4096 /dev/zero > "$t/mark"
     python3 "$mfs" image "$t/vol.img" 32 --label test > /dev/null && python3 "$mfs" put "$t/vol.img" "$t/steps" "$t/mark" / > /dev/null || fail "making a volume" test
     boot trim -machine desk -m 512M -smp 2 -disk "$t/vol.img" -append "init=crash poweroff"
-    [ "$status" -eq 0 ] && grep -aq '^crash: 17 steps done$' "$t/trim.log" && python3 "$mfs" check "$t/vol.img" || fail "the volume" trim
+    [ "$status" -eq 0 ] && grep -aq '^crash: 17 steps done$' "$t/trim.log" && ! grep -aq '^microemu: nvme' "$t/trim.log" && python3 "$mfs" check "$t/vol.img" || fail "the volume" trim
     python3 "$mfs" get "$t/vol.img" /f9 "$t/f9" > /dev/null
     python3 -c 'import sys; sys.exit(open(sys.argv[1], "rb").read() != bytes((i + 9) * 2654435761 % 2**32 >> 13 & 255 for i in range(1000000)))' "$t/f9" || fail "the file that was left is not as it was written" trim
     kib=$(du -k "$t/vol.img" | cut -f1)

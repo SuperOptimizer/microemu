@@ -69,7 +69,11 @@ void pci_msix(PciFn *f, int vec);       /* the device interrupts */
 bool pci_mmio(uint64_t addr, bool write, int size, void *data); /* false: not the bus's or any device's */
 
 /* nvme.c */
-void nvme_add(int bdf, uint16_t vendor, uint16_t device, const char *model, const char *path); /* an NVMe controller whose one namespace is that file */
+typedef struct {
+    uint32_t want, least, piece, pieces; /* pages: how much it would like, and must have; a piece's least; and how many pieces at most (0: any) */
+} Borrow;
+void nvme_add(int bdf, uint16_t vendor, uint16_t device, const char *model, const char *path, const Borrow *); /* an NVMe controller whose one namespace is that file; and
+                                                                 what it asks of the guest's memory, as one with none of its own does, or null */
 
 /* rtl8126.c */
 void rtl8126_add(int bdf, const char *wire); /* a Realtek RTL8126 network card; wire: the socket its cable ends in, or null for none */

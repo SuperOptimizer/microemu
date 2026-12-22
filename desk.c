@@ -131,6 +131,7 @@ static const struct {
 void desk_init(void)
 {
     static const char *const model[] = {"CT1000P510SSD8", "SPCC M.2 PCIe SSD", "CT4000P3PSSD8"}; /* what the three disks call themselves */
+    static const Borrow borrow[] = {{12288, 4096, 0, 0}, {10240, 2560, 256, 1}, {51200, 2048, 0, 4}}; /* none has memory of its own; what they ask for is made up, so that they differ */
     int disk = 0;
     if (opts.ncpu > 32) die("the desk machine has 32 processors");
     if (opts.ndisk > (int)countof(model)) die("the desk machine has room for %d disks", (int)countof(model));
@@ -143,7 +144,7 @@ void desk_init(void)
         else if (map[i].class_code != NVME)
             pci_add(bdf, map[i].vendor, map[i].device, map[i].class_code, 0, 0, 0, nullptr, nullptr);
         else if (disk < opts.ndisk) /* a slot with no file for it is an empty slot */
-            nvme_add(bdf, map[i].vendor, map[i].device, model[disk], opts.disk[disk]), disk++;
+            nvme_add(bdf, map[i].vendor, map[i].device, model[disk], opts.disk[disk], &borrow[disk]), disk++;
     }
 }
 
