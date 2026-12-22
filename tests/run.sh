@@ -1,8 +1,9 @@
 #!/bin/sh
-# run.sh MICROEMU MICROS_DIR: boots micros (built in MICROS_DIR/build) three times. Its self tests, with four
+# run.sh MICROEMU MICROS_DIR: boots micros (built in MICROS_DIR/build) four times. Its self tests, with four
 # processors and the test disk: status 0 and "tests: all passed"; one of its programs reads the terminal, and each time
 # it asks, this types at the guest's serial port. A fault on purpose: status 1 and a report with a backtrace. A program
-# from its initrd as init: the program's own exit status, 7. The processors are KVM's where there is /dev/kvm, else
+# from its initrd as init: the program's own exit status, 7. And a volume that files are written to and removed from: what
+# they had is free again in the disk's file too (TRIM), and what is left is right. The processors are KVM's where there is /dev/kvm, else
 # microemu's interpreter; EMULATE=1 asks for the interpreter anyway, JIT=1 for the interpreter with the translator.
 emu=$1 m=$2/build
 t=$(mktemp -d) || exit 1
@@ -47,4 +48,17 @@ boot panic -m 512M -smp 2 -append "test=panic"
     fail "the deliberate fault was not reported" panic
 boot init -m 512M -smp 1 -append "init=glibc exit"
 [ "$status" -eq 7 ] || fail "init=glibc" init
+mfs=$2/tools/mfs.py
+if [ -f "$mfs" ] && grep -aq '\] nvme0n1: .*, trim$' "$t/test.log"; then # (a micros that does; on the desk machine, as that can be turned off, which is when the last of it is trimmed)
+    { for i in 1 2 3 4 5 6 7 8 9; do echo "replace f$i 1000000 $i"; done; for i in 1 2 3 4 5 6 7 8; do echo "unlink f$i"; done; } > "$t/steps"
+    head -c 4096 /dev/zero > "$t/mark"
+    python3 "$mfs" image "$t/vol.img" 32 --label test > /dev/null && python3 "$mfs" put "$t/vol.img" "$t/steps" "$t/mark" / > /dev/null || fail "making a volume" test
+    boot trim -machine desk -m 512M -smp 2 -disk "$t/vol.img" -append "init=crash poweroff"
+    [ "$status" -eq 0 ] && grep -aq '^crash: 17 steps done$' "$t/trim.log" && python3 "$mfs" check "$t/vol.img" || fail "the volume" trim
+    python3 "$mfs" get "$t/vol.img" /f9 "$t/f9" > /dev/null
+    python3 -c 'import sys; sys.exit(open(sys.argv[1], "rb").read() != bytes((i + 9) * 2654435761 % 2**32 >> 13 & 255 for i in range(1000000)))' "$t/f9" || fail "the file that was left is not as it was written" trim
+    kib=$(du -k "$t/vol.img" | cut -f1)
+    [ "$kib" -lt 3000 ] || fail "one file of 1000 KB is left, and the disk's file has $kib KiB" trim
+    echo "trim: the disk's file has $kib KiB"
+fi
 echo "PASS"

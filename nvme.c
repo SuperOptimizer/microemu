@@ -128,6 +128,7 @@ static uint16_t identify(Nvme *n, const Cmd *c)
         put(d + 80, 0x10200, 4);
         d[512] = 0x66, d[513] = 0x44; /* commands of 64 bytes, completions of 16 */
         put(d + 516, 1, 4);           /* namespaces */
+        d[520] = 1 << 2;              /* it knows dataset management */
         break;
     case 2: /* the namespaces in use, after a given one */
         if (c->nsid < 1) put(d, 1, 4);
@@ -187,11 +188,39 @@ static uint16_t admin(Nvme *n, const Cmd *c, uint32_t *result)
     }
 }
 
+/* Dataset management: of what it can say about blocks only that nobody wants what is in them. Then the file need not hold it either:
+   there is a hole there, which reads as zeroes, if the host's file system can do that, and what was there if not. */
+static uint16_t dsm(Nvme *n, const Cmd *c)
+{
+    struct {
+        uint32_t attr, count;
+        uint64_t lba;
+    } r[256]; /* a copy: the guest could change its own while we look */
+    uint32_t nr = (c->cdw10 & 0xff) + 1;
+    uint8_t *d = (uint8_t *)r;
+    struct iovec iov[2];
+    int k = prps(c, nr * sizeof *r, iov);
+    if (k < 0) return TRANSFER_ERROR;
+    for (int i = 0; i < k; d += iov[i].iov_len, i++) memcpy(d, iov[i].iov_base, iov[i].iov_len);
+    for (uint32_t i = 0; i < nr; i++)
+        if (r[i].lba > n->nblocks || r[i].count > n->nblocks - r[i].lba) return LBA_RANGE;
+    if (!(c->cdw11 & 4)) return 0; /* a hint about how it will be used */
+    for (uint32_t i = 0; i < nr; i++) {
+        if (!r[i].count) continue;
+        while (fallocate(n->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(r[i].lba << LBA_SHIFT), (off_t)r[i].count << LBA_SHIFT)) {
+            if (errno == EINTR) continue;
+            if (errno == EOPNOTSUPP || errno == ENOSYS) return 0;
+            return WRITE_FAULT;
+        }
+    }
+    return 0;
+}
 static uint16_t io(Nvme *n, const Cmd *c)
 {
     if (c->opc == 0) return fdatasync(n->fd) ? WRITE_FAULT : 0; /* flush */
-    if (c->opc != 1 && c->opc != 2) return INVALID_OPCODE;
+    if (c->opc != 1 && c->opc != 2 && c->opc != 9) return INVALID_OPCODE;
     if (c->nsid != 1) return INVALID_NS;
+    if (c->opc == 9) return dsm(n, c);
     uint64_t lba = c->cdw10 | (uint64_t)c->cdw11 << 32, count = (c->cdw12 & 0xffff) + 1, len = count << LBA_SHIFT;
     if (lba >= n->nblocks || count > n->nblocks - lba) return LBA_RANGE;
     if (len > PAGE << MDTS) return INVALID_FIELD;

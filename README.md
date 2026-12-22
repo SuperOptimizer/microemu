@@ -73,7 +73,8 @@ them everything else is built all the same and `-jit` says what is missing.
 - **PCI Express:** configuration space in memory, 64-bit BARs, MSI-X; one bus on the small PC, and on the desk
   machine bridges to more, with devices of several functions, numbered and given addresses as firmware would (`pci.c`).
 - **NVMe:** a controller for each `-disk`, with one namespace, a file; queues created and deleted, reads and writes
-  of any length the standard's PRP lists can describe, straight between the file and the guest's pages (`nvme.c`).
+  of any length the standard's PRP lists can describe, straight between the file and the guest's pages; blocks the
+  guest says it has no more use for (TRIM) are a hole in the file again (`nvme.c`).
 - **Network card:** a Realtek RTL8126 (`rtl8126.c`), the desk machine's, as far as a driver needs it to be one: reset,
   the two rings of descriptors and the bit that says there is something to send, the receive filter and the gate in
   front of it, interrupts by MSI-X with their mask and status, the windows onto the MAC's and the PHY's further
