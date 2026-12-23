@@ -1,7 +1,8 @@
 /* The interpreter's floating-point and vector half: x87, SSE to SSE4.2, AVX, AVX2, FMA and F16C, and the instructions
    that save and restore all of it. The arithmetic is the host's own, done under the guest's rounding mode, and what
    it raised goes into the guest's status flags; nothing is ever delivered as a fault (a guest that unmasks
-   floating-point exceptions gets none), and denormals-are-zero and flush-to-zero are accepted and ignored.
+   floating-point exceptions gets none). Denormals-are-zero and flush-to-zero are the host's own too, where that has them (x86-64;
+   elsewhere they are accepted and ignored).
 
    Not here, and stopping the machine if met: MMX, the horizontal adds, the dot products, the masked moves, the
    gathers, binary-coded decimal. x87 goes through the host's long double, so its transcendental functions (fsin,
@@ -11,6 +12,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __x86_64__
+#include <xmmintrin.h>
+#endif
 #include "emu.h"
 
 #pragma STDC FENV_ACCESS ON
@@ -20,18 +24,31 @@
 
 static const int host_rc[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
 static int host_now; /* the host's rounding mode, as we last left it: a fault can leave an instruction between the two below */
-static void fp_begin(int rc)
+static unsigned host_tiny; /* and what it does with tiny numbers: MXCSR's bits 6 (a denormal operand is zero) and 15 (such a result is zero) */
+#define TINY 0x8040u
+static void fp_begin(int rc, uint32_t mxcsr)
 {
     if (rc != host_now) fesetround(host_rc[host_now = rc]);
     feclearexcept(FE_ALL_EXCEPT);
+#ifdef __x86_64__
+    if ((mxcsr & TINY) != host_tiny) host_tiny = mxcsr & TINY, _mm_setcsr((_mm_getcsr() & ~TINY) | host_tiny);
+#else
+    (void)mxcsr, (void)host_tiny;
+#endif
 }
 static uint32_t fp_end(void) /* what the arithmetic raised, as MXCSR's (and the x87 status word's) low bits */
 {
     int e = fetestexcept(FE_ALL_EXCEPT);
     return (e & FE_INVALID ? 1u : 0) | (e & FE_DIVBYZERO ? 4u : 0) | (e & FE_OVERFLOW ? 8u : 0) | (e & FE_UNDERFLOW ? 0x10u : 0) | (e & FE_INEXACT ? 0x20u : 0);
 }
-#define SSE_BEGIN(c) fp_begin((int)((c)->mxcsr >> 13 & 3))
+#define SSE_BEGIN(c) fp_begin((int)((c)->mxcsr >> 13 & 3), (c)->mxcsr)
 #define SSE_END(c) ((c)->mxcsr |= fp_end())
+static void daz(const Cpu *c, Vec *v, bool wide) /* the operand as it counts, for what only looks at it: denormals are zero, if the guest wants that */
+{
+    if (!(c->mxcsr & 0x40)) return;
+    for (int i = 0; wide && i < 4; i++) if (!(v->q[i] & 0x7ff0000000000000)) v->q[i] &= 1ull << 63;
+    for (int i = 0; !wide && i < 8; i++) if (!(v->d[i] & 0x7f800000)) v->d[i] &= 1u << 31;
+}
 static bool snan32f(uint32_t v) { return (v & 0x7fc00000) == 0x7f800000 && (v & 0x3fffff); }
 static bool qnan32f(uint32_t v) { return (v & 0x7fc00000) == 0x7fc00000; }
 static bool snan64f(uint64_t v) { return (v & 0x7ff8000000000000) == 0x7ff0000000000000 && (v & 0x7ffffffffffff); }
@@ -358,7 +375,10 @@ bool vec_op(D *d)
         if (!d->vex && pp < 2) aligned(d, 16);
         src(d, &b, pp == 2 ? 4 : pp == 3 ? 8 : n);
         SSE_BEGIN(c);
-        bool ok = fp_arith(op, pp, &a, &b, &r, n);
+        Vec x = a, y = b;
+        if (op == 0x15d || op == 0x15f) daz(c, &x, pp & 1), daz(c, &y, pp & 1);
+        bool ok = fp_arith(op, pp, &x, &y, &r, n);
+        if (ok && pp >= 2) memcpy(r.b + (pp == 2 ? 4 : 8), a.b + (pp == 2 ? 4 : 8), (size_t)(pp == 2 ? 12 : 8)); /* (what is above a scalar is as it was) */
         SSE_END(c);
         if (ok) put(d, &r, pp >= 2 ? 16 : n);
         return ok;
@@ -502,6 +522,7 @@ bool vec_op(D *d)
     case K(0x12e, 0): case K(0x12e, 1): case K(0x12f, 0): case K(0x12f, 1): { /* ucomiss, ucomisd, comiss, comisd */
         src(d, &b, pp ? 8 : 4);
         a = c->v[d->reg];
+        SSE_BEGIN(c);
         double x = pp ? a.g[0] : a.f[0], y = pp ? b.g[0] : b.f[0];
         bool un = isunordered(x, y);
         if (un && (op == 0x12f || (pp ? snan64(a.g[0]) || snan64(b.g[0]) : snan32(a.f[0]) || snan32(b.f[0])))) c->mxcsr |= 1;
@@ -556,6 +577,7 @@ bool vec_op(D *d)
         src(d, &b, pp == 2 ? 4 : pp == 3 ? 8 : n);
         imm = fetch8(d) & (d->vex ? 31 : 7);
         r = a;
+        SSE_BEGIN(c);
         for (int i = 0; i < (pp >= 2 ? 1 : n / (pp & 1 ? 8 : 4)); i++)
             if (pp & 1) r.q[i] = fp_cmp(c, a.g[i], b.g[i], snan64(a.g[i]) || snan64(b.g[i]), imm) ? ~0ull : 0;
             else r.d[i] = fp_cmp(c, a.f[i], b.f[i], snan32(a.f[i]) || snan32(b.f[i]), imm) ? ~0u : 0;
@@ -726,7 +748,7 @@ bool vec_op(D *d)
         bool dbl = op & 1, scalar = op >= 0x30a;
         src(d, &b, scalar ? (dbl ? 8 : 4) : n), imm = fetch8(d);
         r = scalar ? a : b;
-        SSE_BEGIN(c);
+        fp_begin((int)(c->mxcsr >> 13 & 3), 0), daz(c, &b, dbl); /* (it flushes no result) */
         for (int i = 0; i < (scalar ? 1 : n / (dbl ? 8 : 4)); i++)
             if (dbl) r.g[i] = fp_round(b.g[i], imm, false);
             else r.f[i] = (float)fp_round(b.f[i], imm, true);
@@ -752,7 +774,7 @@ bool vec_op(D *d)
         imm = fetch8(d);
         a = c->v[d->reg];
         int rc = imm & 4 ? (int)(c->mxcsr >> 13 & 3) : imm & 3;
-        fp_begin(rc);
+        fp_begin(rc, 0), daz(c, &a, false); /* (it flushes no result) */
         for (int i = 0; i < n / 4; i++) {
             _Float16 h = (_Float16)a.f[i];
             memcpy(&r.w[i], &h, 2);
@@ -854,7 +876,7 @@ void x87_op(D *d)
     modrm(d);
     int k = d->reg & 7, i = d->rm & 7, rc = c->fcw >> 10 & 3;
     long double x, st0 = ld(&ST(c, 0));
-    fp_begin(rc);
+    fp_begin(rc, 0);
     if (d->mod != 3) {
         uint64_t ea = d->ea;
         Vec m = {0};
@@ -1010,7 +1032,7 @@ static void fx_load(Cpu *c, const uint8_t *m, bool x87, bool sse)
     if (sse)
         for (int i = 0; i < 16; i++) memcpy(c->v[i].b, m + 160 + 16 * i, 16);
 }
-#define MXCSR_MASK 0xffbfu
+#define MXCSR_MASK 0xffffu
 void fpstate_op(D *d)
 {
     Cpu *c = d->c;

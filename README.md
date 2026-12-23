@@ -117,7 +117,7 @@ guest. Its processors are always the interpreter's (or `-jit`).
 **The interpreter.** `make insn`: 859 kinds of instruction (the integer ones in every operand size and addressing form,
 flags, stack and string instructions, BMI and ADX, the vector moves, integer and floating-point arithmetic,
 comparisons, conversions, shuffles and blends of SSE to AVX2, FMA, F16C, the string comparisons), each run 20,000
-times with random registers, flags, memory and rounding mode by the host's processor (a Xeon) and by the interpreter:
+times with random registers, flags, memory, rounding mode and treatment of tiny numbers (denormals-are-zero, flush-to-zero) by the host's processor (a Xeon) and by the interpreter:
 registers, flags, vector registers, MXCSR and memory agree every time, or both fault alike; flags a processor
 leaves undefined are not compared. It found four mistakes, all in floating point's corners (which NaN a fused
 multiply-add keeps, and "inexact" or "invalid" in three conversions). `make test` with no KVM: micros with 4

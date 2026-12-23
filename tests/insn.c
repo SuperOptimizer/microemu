@@ -578,7 +578,7 @@ static bool one(const Pat *p)
     for (int i = 0; i < 16; i++) s.gpr[i] = rnd_reg();
     s.gpr[4] = STACK;
     s.rflags = 0x202 | (rnd64() & (ALLF | DF));
-    s.mxcsr = 0x1f80 | (rnd(3) ? 0 : rnd(4) << 13);
+    s.mxcsr = 0x1f80 | (uint32_t)(rnd(3) ? 0 : rnd(4) << 13) | (rnd(4) ? 0 : 0x40) | (rnd(4) ? 0 : 0x8000); /* rounding; tiny numbers are zero, as operands or as results */
     for (int i = 0; i < 16; i++)
         for (int j = 0; j < 4; j++) {
             uint64_t v = rnd(8) ? rnd64() : rnd_reg();
